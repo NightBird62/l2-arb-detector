@@ -11,3 +11,6 @@ add_executable(bot
 )
 
 target_include_directories(bot PRIVATE src)
+
+find_package(simdjson CONFIG REQUIRED)
+target_link_libraries(bot PRIVATE simdjson::simdjson)

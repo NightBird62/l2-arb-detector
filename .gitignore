@@ -1,1 +1,13 @@
 build/
+out/
+vcpkg/
+vcpkg_installed/
+.cache/
+.vscode/
+compile_commands.json
+*.o
+*.obj
+*.a
+*.so
+*.dylib
+*.exe
