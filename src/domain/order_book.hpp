@@ -1,0 +1,51 @@
+#pragma once
+
+#include "types.hpp"
+#include <array>
+#include <cstddef>
+#include <cstdint>
+
+namespace domain {
+
+    constexpr std::size_t BOOK_DEPTH = 10;
+
+    struct PriceLevel {
+        int64_t price{0}; // scaled by PRICE_SCALE
+        int64_t qty{0};   // scaled by QTY_SCALE
+    };
+
+    // top-N L2 order book snapshot from a single exchange
+    struct OrderBookTick {
+        ExchangeID exchange{};
+        SymbolID   symbol{};
+
+        // monotonic local timestamp captured when the WebSocket frame arrives (steady_clock, ns)
+        // used for cross-exchange staleness checks and internal latency profiling
+        int64_t    local_recv_ts_ns{0};
+
+        // exchange-reported matching engine / event timestamp (UTC epoch, ms; 0 if unavailable)
+        // used strictly for intra-exchange ordering and feed-lag detection
+        int64_t    exchange_ts_ms{0};
+
+        // sorted from best to worst:
+        // bids[0] = highest bid, bids[1] <= bids[0], ...
+        std::array<PriceLevel, BOOK_DEPTH> bids{};
+        std::size_t bid_count{0};
+
+        // asks[0] = lowest ask, asks[1] >= asks[0], ...
+        std::array<PriceLevel, BOOK_DEPTH> asks{};
+        std::size_t ask_count{0};
+    };
+
+    // output signal emitted when an opportunity remains profitable after depth/slippage simulation
+    struct ArbitrageSignal {
+        SymbolID   symbol{};
+        ExchangeID buy_exchange{};          // exchange where we buy (walk asks)
+        ExchangeID sell_exchange{};         // exchange where we sell (walk bids)
+        int64_t    target_qty{0};           // intended trade size (scaled by QTY_SCALE)
+        int64_t    effective_buy_price{0};  // conservative VWAP buy price across book levels
+        int64_t    effective_sell_price{0}; // conservative VWAP sell price across book levels
+        int64_t    net_profit_per_unit{0};  // net profit per 1 base unit after fees & slippage buffer
+    };
+
+} //namespace domain

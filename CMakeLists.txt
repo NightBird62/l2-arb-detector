@@ -13,4 +13,12 @@ add_executable(bot
 target_include_directories(bot PRIVATE src)
 
 find_package(simdjson CONFIG REQUIRED)
-target_link_libraries(bot PRIVATE simdjson::simdjson)
+find_package(boost_beast CONFIG REQUIRED)
+find_package(OpenSSL REQUIRED)
+
+target_link_libraries(bot PRIVATE
+    simdjson::simdjson
+    Boost::beast
+    OpenSSL::SSL
+    OpenSSL::Crypto
+)
