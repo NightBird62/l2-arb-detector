@@ -12,6 +12,14 @@ add_executable(bot
 
 target_include_directories(bot PRIVATE src)
 
+# Enable strict warnings for our target only (imported libraries are treated as SYSTEM)
+if(MSVC)
+    target_compile_options(bot PRIVATE /W4)
+else()
+    target_compile_options(bot PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+set_target_properties(bot PROPERTIES COMPILE_WARNING_AS_ERROR ON)
+
 find_package(simdjson CONFIG REQUIRED)
 find_package(boost_beast CONFIG REQUIRED)
 find_package(OpenSSL REQUIRED)
@@ -22,3 +30,24 @@ target_link_libraries(bot PRIVATE
     OpenSSL::SSL
     OpenSSL::Crypto
 )
+
+enable_testing()
+
+add_executable(audit_tests
+    tests/audit_tests.cpp
+)
+
+target_include_directories(audit_tests PRIVATE src)
+
+if(MSVC)
+    target_compile_options(audit_tests PRIVATE /W4)
+else()
+    target_compile_options(audit_tests PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+set_target_properties(audit_tests PROPERTIES COMPILE_WARNING_AS_ERROR ON)
+
+target_link_libraries(audit_tests PRIVATE
+    simdjson::simdjson
+)
+
+add_test(NAME audit_tests COMMAND audit_tests)

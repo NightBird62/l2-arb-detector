@@ -4,10 +4,15 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
+#include <type_traits>
 
 namespace domain {
 
     constexpr std::size_t BOOK_DEPTH = 10;
+
+    static_assert(BOOK_DEPTH <= std::numeric_limits<uint8_t>::max(),
+                  "BOOK_DEPTH must fit in uint8_t");
 
     struct PriceLevel {
         int64_t price{0}; // scaled by PRICE_SCALE
@@ -18,6 +23,8 @@ namespace domain {
     struct OrderBookTick {
         ExchangeID exchange{};
         SymbolID   symbol{};
+        uint8_t    bid_count{0};
+        uint8_t    ask_count{0};
 
         // monotonic local timestamp captured when the WebSocket frame arrives (steady_clock, ns)
         // used for cross-exchange staleness checks and internal latency profiling
@@ -30,11 +37,9 @@ namespace domain {
         // sorted from best to worst:
         // bids[0] = highest bid, bids[1] <= bids[0], ...
         std::array<PriceLevel, BOOK_DEPTH> bids{};
-        std::size_t bid_count{0};
 
         // asks[0] = lowest ask, asks[1] >= asks[0], ...
         std::array<PriceLevel, BOOK_DEPTH> asks{};
-        std::size_t ask_count{0};
     };
 
     // output signal emitted when an opportunity remains profitable after depth/slippage simulation
@@ -47,5 +52,10 @@ namespace domain {
         int64_t    effective_sell_price{0}; // conservative VWAP sell price across book levels
         int64_t    net_profit_per_unit{0};  // net profit per 1 base unit after fees & slippage buffer
     };
+
+    static_assert(std::is_trivially_copyable_v<OrderBookTick>,
+                  "OrderBookTick must remain trivially copyable for lock-free queues");
+    static_assert(std::is_trivially_copyable_v<ArbitrageSignal>,
+                  "ArbitrageSignal must remain trivially copyable for lock-free queues");
 
 } //namespace domain
