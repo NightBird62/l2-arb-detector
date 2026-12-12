@@ -1,10 +1,16 @@
 #include "adapters/console/tick_printer.hpp"
+#include "adapters/exchanges/kraken_parser.hpp"
 #include "adapters/exchanges/okx_parser.hpp"
+#include "adapters/exchanges/symbol_map.hpp"
 #include "adapters/network/ws_client.hpp"
+#include "domain/ports.hpp"
+#include <array>
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/signal_set.hpp>
 #include <boost/asio/ssl/context.hpp>
+#include <chrono>
 #include <csignal>
+#include <cstddef>
 #include <exception>
 #include <iostream>
 #include <memory>
@@ -14,23 +20,92 @@
 namespace net = boost::asio;
 namespace ssl = boost::asio::ssl;
 
+namespace {
+
+    constexpr std::size_t SYMBOL_COUNT = static_cast<std::size_t>(domain::SymbolID::Count);
+    constexpr std::chrono::seconds KRAKEN_RESYNC_COOLDOWN{3};
+
+    struct ResyncCooldown {
+        std::chrono::steady_clock::time_point last_resync{};
+        bool has_resynced{false};
+    };
+
+    // Placeholder consumer until the arbitrage engine is plugged in
+    class ConsoleMarketDataConsumer {
+    public:
+        void on_tick(const domain::OrderBookTick& tick) const {
+            adapters::console::print_tick(tick);
+        }
+
+        void invalidate_exchange(domain::ExchangeID exchange) const {
+            std::cerr << "[engine] invalidated all books for "
+                      << adapters::console::to_string(exchange) << '\n';
+        }
+
+        void invalidate_symbol(domain::ExchangeID exchange, domain::SymbolID symbol) const {
+            std::cerr << "[engine] invalidated book for "
+                      << adapters::console::to_string(exchange) << " | "
+                      << adapters::console::to_string(symbol) << '\n';
+        }
+    };
+
+    static_assert(domain::MarketDataConsumer<ConsoleMarketDataConsumer>);
+
+} // namespace
+
 int main() {
     try {
-        // Declared before io_context so they outlive pending completion handlers during teardown
+        // Declare SSL context, consumer/engine, parsers, and resync state BEFORE io_context
+        // so io_context (and all pending async handlers referencing them) is destroyed first.
         ssl::context ctx{ssl::context::tls_client};
         ctx.set_options(
-            ssl::context::default_workarounds |
-            ssl::context::no_sslv2 |
-            ssl::context::no_sslv3 |
-            ssl::context::no_tlsv1 |
-            ssl::context::no_tlsv1_1);
+            ssl::context::default_workarounds | ssl::context::no_sslv2 |
+            ssl::context::no_sslv3 | ssl::context::no_tlsv1 | ssl::context::no_tlsv1_1);
         ctx.set_default_verify_paths();
         ctx.set_verify_mode(ssl::verify_peer);
 
-        adapters::exchanges::OkxBooks5Parser parser;
+        ConsoleMarketDataConsumer consumer;
+        adapters::exchanges::OkxBooks5Parser okx_parser;
+
+        constexpr std::size_t KRAKEN_BOOK_DEPTH = 10;
+        std::array<ResyncCooldown, SYMBOL_COUNT> kraken_resync_state{};
+        std::weak_ptr<adapters::network::WsClient> kraken_client_weak;
+
+        adapters::exchanges::KrakenBookParser kraken_parser(
+            [&consumer, &kraken_resync_state, &kraken_client_weak](domain::SymbolID sym) {
+                consumer.invalidate_symbol(domain::ExchangeID::Kraken, sym);
+
+                auto kraken_client = kraken_client_weak.lock();
+                const std::string_view pair =
+                    adapters::exchanges::format_symbol(sym, &adapters::exchanges::SymbolNames::slash);
+                if (!kraken_client || pair.empty()) return;
+
+                const auto now = std::chrono::steady_clock::now();
+                auto& cooldown = kraken_resync_state[static_cast<std::size_t>(sym)];
+                if (cooldown.has_resynced && (now - cooldown.last_resync) < KRAKEN_RESYNC_COOLDOWN) {
+                    std::cerr << "[main] Kraken book invalidated repeatedly for " << pair
+                              << " within " << KRAKEN_RESYNC_COOLDOWN.count()
+                              << "s cooldown, forcing reconnect...\n";
+                    kraken_resync_state.fill({});
+                    kraken_client->reconnect("repeated Kraken book invalidation");
+                    return;
+                }
+
+                cooldown = {now, true};
+                std::cerr << "[main] Kraken book invalidated for " << pair
+                          << ", requesting fresh snapshot...\n";
+
+                const std::string depth_str = std::to_string(KRAKEN_BOOK_DEPTH);
+                kraken_client->send_text(
+                    std::string(R"({"method":"unsubscribe","params":{"channel":"book","symbol":[")") +
+                    std::string(pair) + R"("],"depth":)" + depth_str + "}}");
+                kraken_client->send_text(
+                    std::string(R"({"method":"subscribe","params":{"channel":"book","symbol":[")") +
+                    std::string(pair) + R"("],"depth":)" + depth_str + R"(,"snapshot":true}})");
+            },
+            KRAKEN_BOOK_DEPTH);
 
         net::io_context ioc;
-
         net::signal_set signals(ioc, SIGINT, SIGTERM);
         signals.async_wait([&ioc](const boost::system::error_code& ec, int sig) {
             if (!ec) {
@@ -39,29 +114,51 @@ int main() {
             }
         });
 
-        auto on_message = [&parser](std::string_view raw_json, int64_t local_recv_ts_ns) {
-            if (auto tick = parser.parse(raw_json, local_recv_ts_ns)) {
-                adapters::console::print_tick(*tick);
-            }
-        };
+        auto okx_client = std::make_shared<adapters::network::WsClient>(
+            ioc, ctx,
+            [&okx_parser, &consumer](std::string_view raw_json, int64_t recv_ts_ns) {
+                if (const auto tick = okx_parser.parse(raw_json, recv_ts_ns)) consumer.on_tick(*tick);
+            },
+            [&consumer]() {
+                consumer.invalidate_exchange(domain::ExchangeID::OKX);
+                std::cerr << "[main] OKX disconnected\n";
+            },
+            [](std::string_view msg) noexcept { return msg == "pong"; });
 
-        auto on_disconnect = []() {
-            std::cerr << "[main] OKX disconnected, invalidating book state\n";
-        };
+        okx_client->set_intervals(std::chrono::seconds{15}, std::chrono::seconds{25});
+        okx_client->run(
+            "ws.okx.com", "8443", "/ws/v5/public",
+            R"({"op":"subscribe","args":[{"channel":"books5","instId":"BTC-EUR"},{"channel":"books5","instId":"ETH-EUR"}]})",
+            "ping");
 
-        const std::string sub_msg =
-            R"({"op":"subscribe","args":[{"channel":"books5","instId":"BTC-EUR"},{"channel":"books5","instId":"ETH-EUR"}]})";
+        auto kraken_client = std::make_shared<adapters::network::WsClient>(
+            ioc, ctx,
+            [&kraken_parser, &consumer](std::string_view raw_json, int64_t recv_ts_ns) {
+                if (const auto tick = kraken_parser.parse(raw_json, recv_ts_ns)) consumer.on_tick(*tick);
+            },
+            [&kraken_parser, &kraken_resync_state, &consumer]() {
+                kraken_parser.reset();
+                kraken_resync_state.fill({});
+                consumer.invalidate_exchange(domain::ExchangeID::Kraken);
+                std::cerr << "[main] Kraken disconnected, local book invalidated\n";
+            },
+            [](std::string_view msg) noexcept {
+                return msg.find("\"method\":\"pong\"") != std::string_view::npos ||
+                       msg.find("\"channel\":\"heartbeat\"") != std::string_view::npos;
+            });
+        kraken_client_weak = kraken_client;
 
-        auto client = std::make_shared<adapters::network::WsClient>(
-            ioc, ctx, on_message, on_disconnect);
-        client->run("ws.okx.com", "8443", "/ws/v5/public", sub_msg, "ping");
+        kraken_client->set_intervals(std::chrono::seconds{10}, std::chrono::seconds{20});
+        const std::string kraken_sub =
+            std::string(R"({"method":"subscribe","params":{"channel":"book","symbol":["BTC/EUR","ETH/EUR"],"depth":)") +
+            std::to_string(KRAKEN_BOOK_DEPTH) + R"(,"snapshot":true}})";
+        kraken_client->run("ws.kraken.com", "443", "/v2", kraken_sub, R"({"method":"ping"})");
 
-        std::cout << "connecting to OKX books5...\n";
+        std::cout << "connecting to OKX and Kraken...\n";
         ioc.run();
     } catch (const std::exception& ex) {
         std::cerr << "[fatal] " << ex.what() << '\n';
         return 1;
     }
-
     return 0;
 }

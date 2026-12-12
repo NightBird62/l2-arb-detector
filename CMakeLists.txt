@@ -48,6 +48,9 @@ set_target_properties(audit_tests PROPERTIES COMPILE_WARNING_AS_ERROR ON)
 
 target_link_libraries(audit_tests PRIVATE
     simdjson::simdjson
+    Boost::beast
+    OpenSSL::SSL
+    OpenSSL::Crypto
 )
 
 add_test(NAME audit_tests COMMAND audit_tests)

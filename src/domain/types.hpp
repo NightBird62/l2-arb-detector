@@ -2,12 +2,13 @@
 
 #include <cstdint>
 #include <limits>
+#include <optional>
 
 namespace domain {
 
-    constexpr int64_t PRICE_SCALE = 100'000'000; // price
-    constexpr int64_t QTY_SCALE   = 100'000'000; // quantity
-    constexpr int64_t FEE_SCALE   = 100'000'000; // fees
+    constexpr int64_t PRICE_SCALE = 100'000'000;
+    constexpr int64_t QTY_SCALE   = 100'000'000;
+    constexpr int64_t FEE_SCALE   = 100'000'000;
 
     static_assert(PRICE_SCALE == 100'000'000 && QTY_SCALE == 100'000'000,
                   "PRICE_SCALE and QTY_SCALE must both equal 10^8");
@@ -17,7 +18,7 @@ namespace domain {
         OKX     = 1,
         Bybit   = 2,
         Kraken  = 3,
-        Count   = 4 // how many trading platforms
+        Count   = 4
     };
 
     enum class SymbolID : uint16_t {
@@ -26,7 +27,7 @@ namespace domain {
         SOLEUR  = 2,
         BTCUSDC = 3,
         SOLUSDC = 4,
-        Count   = 5 // how many coins we are working on
+        Count   = 5
     };
 
     enum class OrderType : uint8_t {
@@ -36,14 +37,16 @@ namespace domain {
 
     namespace detail {
 
-        [[nodiscard]] constexpr bool is_valid_non_negative(double val) noexcept {
-            // NaN fails (val == val); infinities are rejected by the upper-bound check
-            return (val == val) && (val >= 0.0);
-        }
+        __extension__ using int128_t = __int128;
 
         // Subtract 1024 (1 ULP at 2^62) so double representation stays strictly below INT64_MAX
         constexpr double MAX_SAFE_SCALED =
             static_cast<double>(std::numeric_limits<int64_t>::max() - 1024);
+
+        [[nodiscard]] constexpr bool is_valid_non_negative(double val) noexcept {
+            // NaN fails (val == val); infinities are rejected by the upper-bound check
+            return (val == val) && (val >= 0.0);
+        }
 
         // Scales tolerance to ~4 ULPs of IEEE 754 double precision so binary drift at
         // BTC-scale prices (e.g. 87654.29 * 10^8) is absorbed while remaining << 0.5 satoshi
@@ -56,31 +59,39 @@ namespace domain {
         }
 
         [[nodiscard]] constexpr int64_t floor_scaled(double scaled) noexcept {
-            if (!is_valid_non_negative(scaled) || scaled >= MAX_SAFE_SCALED) {
-                return 0;
-            }
+            if (!is_valid_non_negative(scaled) || scaled >= MAX_SAFE_SCALED) return 0;
             return static_cast<int64_t>(scaled + snap_epsilon(scaled));
         }
 
         [[nodiscard]] constexpr int64_t ceil_scaled(double scaled) noexcept {
-            if (!is_valid_non_negative(scaled) || scaled <= 0.0 || scaled >= MAX_SAFE_SCALED) {
-                return 0;
-            }
+            if (!is_valid_non_negative(scaled) || scaled <= 0.0 || scaled >= MAX_SAFE_SCALED) return 0;
             const double adjusted = scaled - snap_epsilon(scaled);
-            if (adjusted <= 0.0) {
-                return 1;
-            }
+            if (adjusted <= 0.0) return 1;
             const auto truncated = static_cast<int64_t>(adjusted);
             return (adjusted > static_cast<double>(truncated)) ? (truncated + 1) : truncated;
         }
 
+        // Checked 128-bit (a * b) / denom for non-negative values; guards against int64_t overflow
+        template <bool Ceil>
+        [[nodiscard]] constexpr std::optional<int64_t> mul_div(
+            int64_t a, int64_t b, int64_t denom) noexcept {
+            if (a < 0 || b < 0 || denom <= 0) return std::nullopt;
+            const int128_t prod = static_cast<int128_t>(a) * static_cast<int128_t>(b);
+            const int128_t d = static_cast<int128_t>(denom);
+            int128_t quot = prod / d;
+            if constexpr (Ceil) {
+                if (prod % d != 0) ++quot;
+            }
+            if (quot > static_cast<int128_t>(std::numeric_limits<int64_t>::max())) return std::nullopt;
+            return static_cast<int64_t>(quot);
+        }
+
     } // namespace detail
 
-    // Conservative price conversion: Ask rounds up (ceil), Bid rounds down (floor)
+    // Conservative price conversion: Ask -> ceil, Bid -> floor
     [[nodiscard]] constexpr int64_t to_fixed_price(double raw_price, OrderType type) noexcept {
         const double scaled = raw_price * static_cast<double>(PRICE_SCALE);
-        return (type == OrderType::Ask) ? detail::ceil_scaled(scaled)
-                                        : detail::floor_scaled(scaled);
+        return (type == OrderType::Ask) ? detail::ceil_scaled(scaled) : detail::floor_scaled(scaled);
     }
 
     // Always floor: avoid overestimating available order quantity
@@ -88,7 +99,7 @@ namespace domain {
         return detail::floor_scaled(raw_qty * static_cast<double>(QTY_SCALE));
     }
 
-    // Conservative fee conversion (always rounds up / ceil to avoid underestimating costs)
+    // Always ceil: avoid underestimating fee costs
     [[nodiscard]] constexpr int64_t to_fixed_fee_pct(double fee_percent) noexcept {
         return detail::ceil_scaled((fee_percent / 100.0) * static_cast<double>(FEE_SCALE));
     }
@@ -97,13 +108,32 @@ namespace domain {
     [[nodiscard]] constexpr int64_t bps_to_fixed_fee(int64_t bps) noexcept {
         constexpr int64_t fee_per_bps = FEE_SCALE / 10'000;
         constexpr int64_t max_safe_bps = std::numeric_limits<int64_t>::max() / fee_per_bps;
-        if (bps <= 0) {
-            return 0;
-        }
-        if (bps > max_safe_bps) {
-            return std::numeric_limits<int64_t>::max();
-        }
+        if (bps <= 0) return 0;
+        if (bps > max_safe_bps) return std::numeric_limits<int64_t>::max();
         return bps * fee_per_bps;
+    }
+
+    [[nodiscard]] constexpr std::optional<int64_t> mul_div_floor(
+        int64_t a, int64_t b, int64_t denom) noexcept {
+        return detail::mul_div<false>(a, b, denom);
+    }
+
+    [[nodiscard]] constexpr std::optional<int64_t> mul_div_ceil(
+        int64_t a, int64_t b, int64_t denom) noexcept {
+        return detail::mul_div<true>(a, b, denom);
+    }
+
+    // Conservative fee-adjusted prices: buy -> ceil, sell -> floor
+    [[nodiscard]] constexpr std::optional<int64_t> apply_taker_fee_buy(
+        int64_t price, int64_t fee_rate) noexcept {
+        if (price <= 0 || fee_rate < 0 || fee_rate >= FEE_SCALE) return std::nullopt;
+        return mul_div_ceil(price, FEE_SCALE + fee_rate, FEE_SCALE);
+    }
+
+    [[nodiscard]] constexpr std::optional<int64_t> apply_taker_fee_sell(
+        int64_t price, int64_t fee_rate) noexcept {
+        if (price <= 0 || fee_rate < 0 || fee_rate >= FEE_SCALE) return std::nullopt;
+        return mul_div_floor(price, FEE_SCALE - fee_rate, FEE_SCALE);
     }
 
 } // namespace domain
