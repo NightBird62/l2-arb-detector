@@ -9,7 +9,7 @@
 
 namespace domain {
 
-    constexpr std::size_t BOOK_DEPTH = 10;
+    constexpr std::size_t BOOK_DEPTH = 50;
 
     static_assert(BOOK_DEPTH <= std::numeric_limits<uint8_t>::max(),
                   "BOOK_DEPTH must fit in uint8_t");

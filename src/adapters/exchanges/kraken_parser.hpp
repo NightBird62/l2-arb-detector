@@ -1,5 +1,6 @@
 #pragma once
 
+#include "adapters/exchanges/crc32.hpp"
 #include "adapters/exchanges/fixed_point_parser.hpp"
 #include "adapters/exchanges/symbol_map.hpp"
 #include "domain/order_book.hpp"
@@ -18,6 +19,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace adapters::exchanges {
 
@@ -25,15 +27,19 @@ namespace adapters::exchanges {
     public:
         using InvalidatedCallback = std::function<void(domain::SymbolID)>;
 
-        static constexpr std::size_t MAX_TRACKED_LEVELS = 32;
+        static constexpr std::size_t MAX_TRACKED_LEVELS = 128;
         static constexpr std::size_t KRAKEN_CHECKSUM_DEPTH = 10;
+
+        static_assert(MAX_TRACKED_LEVELS <= std::numeric_limits<uint8_t>::max(),
+                      "MAX_TRACKED_LEVELS must fit in uint8_t");
 
         explicit KrakenBookParser(
             InvalidatedCallback on_invalidated = {},
             std::size_t subscribed_depth = domain::BOOK_DEPTH)
-            : on_invalidated_(std::move(on_invalidated))
+            : books_(SYMBOL_COUNT)
+            , on_invalidated_(std::move(on_invalidated))
             , subscribed_depth_(std::clamp<std::size_t>(subscribed_depth, 1, MAX_TRACKED_LEVELS)) {
-            padded_buf_.reserve(8192 + simdjson::SIMDJSON_PADDING);
+            padded_buf_.reserve(16384 + simdjson::SIMDJSON_PADDING);
         }
 
         // Invalidate all local books on disconnect so stale deltas are ignored until fresh snapshots
@@ -43,10 +49,7 @@ namespace adapters::exchanges {
 
         [[nodiscard]] static constexpr uint32_t crc32_update(
             uint32_t crc, std::string_view data) noexcept {
-            for (const char c : data) {
-                crc = (crc >> 8U) ^ CRC32_TABLE[static_cast<uint8_t>((crc ^ static_cast<uint8_t>(c)) & 0xFFU)];
-            }
-            return crc;
+            return adapters::exchanges::crc32_update(crc, data);
         }
 
         [[nodiscard]] std::optional<domain::OrderBookTick> parse(
@@ -155,16 +158,6 @@ namespace adapters::exchanges {
     private:
         static constexpr std::size_t SYMBOL_COUNT = static_cast<std::size_t>(domain::SymbolID::Count);
 
-        static constexpr std::array<uint32_t, 256> CRC32_TABLE = []() constexpr {
-            std::array<uint32_t, 256> table{};
-            for (uint32_t i = 0; i < 256; ++i) {
-                uint32_t c = i;
-                for (int k = 0; k < 8; ++k) c = (c & 1U) ? (0xEDB88320U ^ (c >> 1U)) : (c >> 1U);
-                table[i] = c;
-            }
-            return table;
-        }();
-
         struct ChecksumToken {
             std::array<char, 32> chars{};
             uint8_t len{0};
@@ -246,7 +239,7 @@ namespace adapters::exchanges {
 
         simdjson::ondemand::parser parser_{};
         std::string padded_buf_{};
-        std::array<SymbolBook, SYMBOL_COUNT> books_{};
+        std::vector<SymbolBook> books_;
         InvalidatedCallback on_invalidated_{};
         std::size_t subscribed_depth_{domain::BOOK_DEPTH};
 

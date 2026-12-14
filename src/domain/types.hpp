@@ -1,8 +1,20 @@
 #pragma once
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <string_view>
+
+// Single source of truth for canonical trading pairs (exchange-agnostic):
+// X(EnumName, CanonicalName)
+#define DOMAIN_SYMBOL_LIST(X) \
+    X(BTCEUR,  "BTC-EUR")     \
+    X(ETHEUR,  "ETH-EUR")     \
+    X(SOLEUR,  "SOL-EUR")     \
+    X(BTCUSDC, "BTC-USDC")    \
+    X(SOLUSDC, "SOL-USDC")
 
 namespace domain {
 
@@ -22,13 +34,23 @@ namespace domain {
     };
 
     enum class SymbolID : uint16_t {
-        BTCEUR  = 0,
-        ETHEUR  = 1,
-        SOLEUR  = 2,
-        BTCUSDC = 3,
-        SOLUSDC = 4,
-        Count   = 5
+#define X(id, name) id,
+        DOMAIN_SYMBOL_LIST(X)
+#undef X
+        Count
     };
+
+    constexpr std::size_t SYMBOL_COUNT = static_cast<std::size_t>(SymbolID::Count);
+
+    [[nodiscard]] constexpr std::string_view symbol_to_string(SymbolID sym) noexcept {
+        constexpr std::array<std::string_view, SYMBOL_COUNT> NAMES{
+#define X(id, name) name,
+            DOMAIN_SYMBOL_LIST(X)
+#undef X
+        };
+        const auto idx = static_cast<std::size_t>(sym);
+        return (idx < NAMES.size()) ? NAMES[idx] : "UNKNOWN";
+    }
 
     enum class OrderType : uint8_t {
         Ask = 0,

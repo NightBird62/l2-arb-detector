@@ -18,10 +18,7 @@ namespace adapters::console {
     }
 
     [[nodiscard]] constexpr std::string_view to_string(domain::SymbolID sym) noexcept {
-        constexpr std::array<std::string_view, static_cast<std::size_t>(domain::SymbolID::Count)>
-            NAMES{"BTC-EUR", "ETH-EUR", "SOL-EUR", "BTC-USDC", "SOL-USDC"};
-        const auto idx = static_cast<std::size_t>(sym);
-        return (idx < NAMES.size()) ? NAMES[idx] : "UNKNOWN";
+        return domain::symbol_to_string(sym);
     }
 
     inline void print_tick(const domain::OrderBookTick& tick) {

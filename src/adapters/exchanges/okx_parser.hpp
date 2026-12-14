@@ -4,20 +4,48 @@
 #include "adapters/exchanges/symbol_map.hpp"
 #include "domain/order_book.hpp"
 #include "domain/ports.hpp"
+#include "domain/types.hpp"
+#include <algorithm>
+#include <array>
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <iostream>
+#include <limits>
 #include <optional>
 #include <simdjson.h>
 #include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 namespace adapters::exchanges {
 
-    class OkxBooks5Parser {
+    // Stateful OKX WS v5 "books" (400-level) parser.
+    // Note: OKX deprecated the "checksum" field (now fixed to 0) and uses seqId/prevSeqId for continuity.
+    class OkxBookParser {
     public:
-        OkxBooks5Parser() { padded_buf_.reserve(4096 + simdjson::SIMDJSON_PADDING); }
+        using InvalidatedCallback = std::function<void(domain::SymbolID)>;
+
+        static constexpr std::size_t OKX_BOOK_DEPTH = 400;
+        static constexpr std::size_t MAX_TRACKED_LEVELS = 512;
+
+        static_assert(MAX_TRACKED_LEVELS >= OKX_BOOK_DEPTH,
+                      "MAX_TRACKED_LEVELS must hold a full 400-level OKX book");
+        static_assert(MAX_TRACKED_LEVELS <= std::numeric_limits<uint16_t>::max(),
+                      "MAX_TRACKED_LEVELS must fit in uint16_t");
+
+        explicit OkxBookParser(InvalidatedCallback on_invalidated = {})
+            : books_(SYMBOL_COUNT)
+            , on_invalidated_(std::move(on_invalidated)) {
+            padded_buf_.reserve(65536 + simdjson::SIMDJSON_PADDING);
+        }
+
+        // Invalidate all local books on disconnect so stale deltas are ignored until fresh snapshots
+        void reset() noexcept {
+            for (auto& book : books_) book.clear();
+        }
 
         [[nodiscard]] std::optional<domain::OrderBookTick> parse(
             std::string_view raw_json, int64_t local_recv_ts_ns) {
@@ -44,7 +72,7 @@ namespace adapters::exchanges {
             std::string_view channel;
             std::string_view inst_id;
             if (arg_obj["channel"].get_string().get(channel) != simdjson::SUCCESS ||
-                channel != "books5" ||
+                channel != "books" ||
                 arg_obj["instId"].get_string().get(inst_id) != simdjson::SUCCESS) {
                 return std::nullopt;
             }
@@ -52,8 +80,24 @@ namespace adapters::exchanges {
             const auto symbol = parse_symbol(inst_id, &SymbolNames::dash);
             if (!symbol) return std::nullopt;
 
+            // Subscribe/unsubscribe ack frames have "arg" + "event" but no "action"
+            std::string_view action;
+            const auto action_err = root["action"].get_string().get(action);
+            if (action_err != simdjson::SUCCESS) return std::nullopt;
+            const bool is_snapshot = (action == "snapshot");
+            if (!is_snapshot && action != "update") return std::nullopt;
+
+            auto& book = books_[static_cast<std::size_t>(*symbol)];
+            if (!is_snapshot && !book.has_snapshot) {
+                return std::nullopt;
+            }
+
             simdjson::ondemand::array data_arr;
-            if (root["data"].get_array().get(data_arr) != simdjson::SUCCESS) return std::nullopt;
+            if (const auto data_err = root["data"].get_array().get(data_arr); data_err != simdjson::SUCCESS) {
+                std::cerr << "[okx parser] " << inst_id << " (" << action
+                          << "): parse/format error at data (" << data_err << ")\n";
+                return invalidate(book, *symbol);
+            }
 
             simdjson::ondemand::object book_obj;
             bool has_entry = false;
@@ -61,51 +105,173 @@ namespace adapters::exchanges {
                 has_entry = (elem.get_object().get(book_obj) == simdjson::SUCCESS);
                 break;
             }
-            if (!has_entry) return std::nullopt;
-
-            domain::OrderBookTick tick{};
-            tick.exchange         = domain::ExchangeID::OKX;
-            tick.symbol           = *symbol;
-            tick.local_recv_ts_ns = local_recv_ts_ns;
-
-            auto parse_side = [&](const char* key,
-                                  std::array<domain::PriceLevel, domain::BOOK_DEPTH>& out,
-                                  domain::OrderType side,
-                                  uint8_t& count_out) {
-                simdjson::ondemand::array arr;
-                if (book_obj[key].get_array().get(arr) != simdjson::SUCCESS) return false;
-                const auto parsed = parse_levels(arr, out, side);
-                if (!parsed) return false;
-                count_out = *parsed;
-                return true;
-            };
-
-            if (!parse_side("asks", tick.asks, domain::OrderType::Ask, tick.ask_count) ||
-                !parse_side("bids", tick.bids, domain::OrderType::Bid, tick.bid_count)) {
-                return std::nullopt;
+            if (!has_entry) {
+                std::cerr << "[okx parser] " << inst_id << " (" << action
+                          << "): parse/format error at data[0] (empty or non-object)\n";
+                return invalidate(book, *symbol);
             }
 
+            int64_t seq_id = 0;
+            if (const auto seq_err = book_obj["seqId"].get_int64().get(seq_id); seq_err != simdjson::SUCCESS) {
+                std::cerr << "[okx parser] " << inst_id << " (" << action
+                          << "): parse/format error at seqId (" << seq_err << ")\n";
+                return invalidate(book, *symbol);
+            }
+
+            int64_t prev_seq_id = -1;
+            const auto prev_err = book_obj["prevSeqId"].get_int64().get(prev_seq_id);
+            if (!is_snapshot) {
+                if (prev_err != simdjson::SUCCESS) {
+                    std::cerr << "[okx parser] " << inst_id << " (" << action
+                              << "): parse/format error at prevSeqId (" << prev_err << ")\n";
+                    return invalidate(book, *symbol);
+                }
+                // OKX no-op keepalive: prevSeqId == seqId == last_seq_id
+                if (prev_seq_id == seq_id && seq_id == book.last_seq_id) {
+                    return std::nullopt;
+                }
+                if (prev_seq_id != book.last_seq_id || seq_id <= prev_seq_id) {
+                    std::cerr << "[okx parser] " << inst_id << " (" << action
+                              << "): seqId gap (prev=" << prev_seq_id
+                              << ", seq=" << seq_id << ", last=" << book.last_seq_id << ")\n";
+                    return invalidate(book, *symbol);
+                }
+            } else {
+                if (prev_err != simdjson::SUCCESS && prev_err != simdjson::NO_SUCH_FIELD) {
+                    std::cerr << "[okx parser] " << inst_id << " (" << action
+                              << "): parse/format error at prevSeqId (" << prev_err << ")\n";
+                    return invalidate(book, *symbol);
+                }
+                book.clear();
+            }
+
+            auto apply_side = [&](const char* key, domain::OrderType side) {
+                simdjson::ondemand::array arr;
+                const auto err = book_obj[key].get_array().get(arr);
+                if (err == simdjson::NO_SUCH_FIELD) {
+                    if (!is_snapshot) return true;
+                    std::cerr << "[okx parser] " << inst_id << " (" << action
+                              << "): parse/format error at " << key << " (missing)\n";
+                    return false;
+                }
+                if (err != simdjson::SUCCESS) {
+                    std::cerr << "[okx parser] " << inst_id << " (" << action
+                              << "): parse/format error at " << key << " (" << err << ")\n";
+                    return false;
+                }
+                if (!apply_levels(arr, book, side, is_snapshot)) {
+                    std::cerr << "[okx parser] " << inst_id << " (" << action
+                              << "): parse/format error in " << key << " levels\n";
+                    return false;
+                }
+                return true;
+            };
+            if (!apply_side("asks", domain::OrderType::Ask) ||
+                !apply_side("bids", domain::OrderType::Bid)) {
+                return invalidate(book, *symbol);
+            }
+
+            if (book.bid_count == 0 || book.ask_count == 0 ||
+                book.bids[0].price >= book.asks[0].price) {
+                std::cerr << "[okx parser] " << inst_id << " (" << action
+                          << "): crossed/locked or empty book (bids=" << book.bid_count
+                          << ", asks=" << book.ask_count;
+                if (book.bid_count > 0 && book.ask_count > 0) {
+                    std::cerr << ", best_bid=" << book.bids[0].price
+                              << ", best_ask=" << book.asks[0].price;
+                }
+                std::cerr << ")\n";
+                return invalidate(book, *symbol);
+            }
+
+            int64_t exchange_ts_ms = 0;
             std::string_view ts_str;
             if (book_obj["ts"].get_string().get(ts_str) == simdjson::SUCCESS) {
                 int64_t ts_val = 0;
                 const auto [ptr, ec] =
                     std::from_chars(ts_str.data(), ts_str.data() + ts_str.size(), ts_val);
                 if (ec == std::errc{} && ptr == ts_str.data() + ts_str.size() && ts_val >= 0) {
-                    tick.exchange_ts_ms = ts_val;
+                    exchange_ts_ms = ts_val;
                 }
             }
 
-            if (tick.bid_count == 0 || tick.ask_count == 0 ||
-                tick.bids[0].price >= tick.asks[0].price) {
-                return std::nullopt;
-            }
+            book.last_seq_id = seq_id;
+            book.has_snapshot = true;
 
+            domain::OrderBookTick tick{};
+            tick.exchange         = domain::ExchangeID::OKX;
+            tick.symbol           = *symbol;
+            tick.bid_count        = static_cast<uint8_t>(std::min<std::size_t>(book.bid_count, domain::BOOK_DEPTH));
+            tick.ask_count        = static_cast<uint8_t>(std::min<std::size_t>(book.ask_count, domain::BOOK_DEPTH));
+            tick.local_recv_ts_ns = local_recv_ts_ns;
+            tick.exchange_ts_ms   = exchange_ts_ms;
+            for (uint8_t i = 0; i < tick.bid_count; ++i) tick.bids[i] = book.bids[i];
+            for (uint8_t i = 0; i < tick.ask_count; ++i) tick.asks[i] = book.asks[i];
             return tick;
         }
 
     private:
+        static constexpr std::size_t SYMBOL_COUNT = static_cast<std::size_t>(domain::SymbolID::Count);
+
+        struct SymbolBook {
+            std::array<domain::PriceLevel, MAX_TRACKED_LEVELS> bids{};
+            std::array<domain::PriceLevel, MAX_TRACKED_LEVELS> asks{};
+            uint16_t bid_count{0};
+            uint16_t ask_count{0};
+            int64_t last_seq_id{0};
+            bool has_snapshot{false};
+
+            void clear() noexcept {
+                has_snapshot = false;
+                bid_count = 0;
+                ask_count = 0;
+                last_seq_id = 0;
+            }
+
+            void apply_level(domain::OrderType side, int64_t price, int64_t qty) noexcept {
+                const bool is_bid = (side == domain::OrderType::Bid);
+                auto& levels = is_bid ? bids : asks;
+                uint16_t& count = is_bid ? bid_count : ask_count;
+
+                auto begin = levels.begin();
+                auto end = begin + count;
+                auto it = is_bid
+                    ? std::lower_bound(begin, end, price,
+                                       [](const domain::PriceLevel& e, int64_t p) { return e.price > p; })
+                    : std::lower_bound(begin, end, price,
+                                       [](const domain::PriceLevel& e, int64_t p) { return e.price < p; });
+                const auto idx = static_cast<std::size_t>(it - begin);
+
+                if (idx < count && levels[idx].price == price) {
+                    if (qty == 0) {
+                        for (std::size_t i = idx; i + 1 < count; ++i) levels[i] = levels[i + 1];
+                        --count;
+                    } else {
+                        levels[idx].qty = qty;
+                    }
+                    return;
+                }
+
+                if (qty == 0 || idx >= MAX_TRACKED_LEVELS) return;
+
+                const std::size_t new_count =
+                    std::min<std::size_t>(static_cast<std::size_t>(count) + 1, MAX_TRACKED_LEVELS);
+                for (std::size_t i = new_count - 1; i > idx; --i) levels[i] = levels[i - 1];
+                levels[idx] = domain::PriceLevel{.price = price, .qty = qty};
+                count = static_cast<uint16_t>(new_count);
+            }
+        };
+
         simdjson::ondemand::parser parser_{};
         std::string padded_buf_{};
+        std::vector<SymbolBook> books_;
+        InvalidatedCallback on_invalidated_{};
+
+        std::optional<domain::OrderBookTick> invalidate(SymbolBook& book, domain::SymbolID sym) {
+            book.clear();
+            if (on_invalidated_) on_invalidated_(sym);
+            return std::nullopt;
+        }
 
         static void log_error_event(simdjson::ondemand::object& root) {
             bool has_fields = false;
@@ -132,51 +298,54 @@ namespace adapters::exchanges {
             }
         }
 
-        [[nodiscard]] static std::optional<uint8_t> parse_levels(
+        [[nodiscard]] static bool apply_levels(
             simdjson::ondemand::array& arr,
-            std::array<domain::PriceLevel, domain::BOOK_DEPTH>& out,
-            domain::OrderType type) {
-            uint8_t count = 0;
-            for (auto level_val : arr) {
-                if (static_cast<std::size_t>(count) >= domain::BOOK_DEPTH) break;
+            SymbolBook& book,
+            domain::OrderType side,
+            bool is_snapshot) {
+            bool has_prev_price = false;
+            int64_t prev_price = 0;
 
+            for (auto level_val : arr) {
                 simdjson::ondemand::array level_arr;
-                if (level_val.get_array().get(level_arr) != simdjson::SUCCESS) return std::nullopt;
+                if (level_val.get_array().get(level_arr) != simdjson::SUCCESS) return false;
 
                 std::string_view price_str;
                 std::string_view qty_str;
                 std::size_t idx = 0;
                 for (auto field : level_arr) {
                     if (idx == 0) {
-                        if (field.get_string().get(price_str) != simdjson::SUCCESS) return std::nullopt;
+                        if (field.get_string().get(price_str) != simdjson::SUCCESS) return false;
                     } else if (idx == 1) {
-                        if (field.get_string().get(qty_str) != simdjson::SUCCESS) return std::nullopt;
+                        if (field.get_string().get(qty_str) != simdjson::SUCCESS) return false;
                     } else {
                         break;
                     }
                     ++idx;
                 }
-                if (idx < 2) return std::nullopt;
+                if (idx < 2) return false;
 
-                const auto price = parse_scaled_price(price_str, type);
+                const auto price = parse_scaled_price(price_str, side);
                 const auto qty   = parse_scaled_qty_allow_zero(qty_str);
-                if (!price || *price <= 0 || !qty || *qty < 0) return std::nullopt;
-                if (*qty == 0) continue; // Filter explicit zero / sub-1e-8 dust levels
+                if (!price || *price <= 0 || !qty || *qty < 0) return false;
 
-                if (count > 0) {
-                    const int64_t prev = out[count - 1].price;
-                    if ((type == domain::OrderType::Ask && *price <= prev) ||
-                        (type == domain::OrderType::Bid && *price >= prev)) {
-                        return std::nullopt;
+                if (is_snapshot && *qty > 0) {
+                    if (has_prev_price) {
+                        if ((side == domain::OrderType::Ask && *price <= prev_price) ||
+                            (side == domain::OrderType::Bid && *price >= prev_price)) {
+                            return false;
+                        }
                     }
+                    has_prev_price = true;
+                    prev_price = *price;
                 }
 
-                out[count++] = domain::PriceLevel{.price = *price, .qty = *qty};
+                book.apply_level(side, *price, *qty);
             }
-            return count;
+            return true;
         }
     };
 
-    static_assert(domain::MarketDataParser<OkxBooks5Parser>);
+    static_assert(domain::MarketDataParser<OkxBookParser>);
 
 } // namespace adapters::exchanges

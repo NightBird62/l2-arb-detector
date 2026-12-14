@@ -22,7 +22,8 @@ namespace ssl = boost::asio::ssl;
 
 namespace {
 
-    constexpr std::size_t SYMBOL_COUNT = static_cast<std::size_t>(domain::SymbolID::Count);
+    constexpr std::size_t SYMBOL_COUNT = domain::SYMBOL_COUNT;
+    constexpr std::chrono::seconds OKX_RESYNC_COOLDOWN{3};
     constexpr std::chrono::seconds KRAKEN_RESYNC_COOLDOWN{3};
 
     struct ResyncCooldown {
@@ -65,9 +66,45 @@ int main() {
         ctx.set_verify_mode(ssl::verify_peer);
 
         ConsoleMarketDataConsumer consumer;
-        adapters::exchanges::OkxBooks5Parser okx_parser;
+        std::array<ResyncCooldown, SYMBOL_COUNT> okx_resync_state{};
+        std::weak_ptr<adapters::network::WsClient> okx_client_weak;
 
-        constexpr std::size_t KRAKEN_BOOK_DEPTH = 10;
+        adapters::exchanges::OkxBookParser okx_parser(
+            [&consumer, &okx_resync_state, &okx_client_weak](domain::SymbolID sym) {
+                consumer.invalidate_symbol(domain::ExchangeID::OKX, sym);
+
+                auto okx_client = okx_client_weak.lock();
+                const std::string_view pair =
+                    adapters::exchanges::format_symbol(sym, &adapters::exchanges::SymbolNames::dash);
+                if (!okx_client || pair.empty()) return;
+
+                const auto now = std::chrono::steady_clock::now();
+                auto& cooldown = okx_resync_state[static_cast<std::size_t>(sym)];
+                if (cooldown.has_resynced && (now - cooldown.last_resync) < OKX_RESYNC_COOLDOWN) {
+                    std::cerr << "[main] OKX book invalidated repeatedly for " << pair
+                              << " within " << OKX_RESYNC_COOLDOWN.count()
+                              << "s cooldown, forcing reconnect...\n";
+                    okx_resync_state.fill({});
+                    okx_client->reconnect("repeated OKX book invalidation");
+                    return;
+                }
+
+                cooldown = {now, true};
+                std::cerr << "[main] OKX book invalidated for " << pair
+                          << ", requesting fresh snapshot...\n";
+
+                okx_client->send_text(
+                    std::string(R"({"op":"unsubscribe","args":[{"channel":"books","instId":")") +
+                    std::string(pair) + R"("}]})");
+                okx_client->send_text(
+                    std::string(R"({"op":"subscribe","args":[{"channel":"books","instId":")") +
+                    std::string(pair) + R"("}]})");
+            });
+
+        constexpr std::size_t KRAKEN_BOOK_DEPTH = 100;
+        static_assert(KRAKEN_BOOK_DEPTH >= domain::BOOK_DEPTH &&
+                      KRAKEN_BOOK_DEPTH <= adapters::exchanges::KrakenBookParser::MAX_TRACKED_LEVELS,
+                      "KRAKEN_BOOK_DEPTH must cover domain::BOOK_DEPTH and fit MAX_TRACKED_LEVELS");
         std::array<ResyncCooldown, SYMBOL_COUNT> kraken_resync_state{};
         std::weak_ptr<adapters::network::WsClient> kraken_client_weak;
 
@@ -119,16 +156,19 @@ int main() {
             [&okx_parser, &consumer](std::string_view raw_json, int64_t recv_ts_ns) {
                 if (const auto tick = okx_parser.parse(raw_json, recv_ts_ns)) consumer.on_tick(*tick);
             },
-            [&consumer]() {
+            [&okx_parser, &okx_resync_state, &consumer]() {
+                okx_parser.reset();
+                okx_resync_state.fill({});
                 consumer.invalidate_exchange(domain::ExchangeID::OKX);
-                std::cerr << "[main] OKX disconnected\n";
+                std::cerr << "[main] OKX disconnected, local book invalidated\n";
             },
             [](std::string_view msg) noexcept { return msg == "pong"; });
+        okx_client_weak = okx_client;
 
         okx_client->set_intervals(std::chrono::seconds{15}, std::chrono::seconds{25});
         okx_client->run(
             "ws.okx.com", "8443", "/ws/v5/public",
-            R"({"op":"subscribe","args":[{"channel":"books5","instId":"BTC-EUR"},{"channel":"books5","instId":"ETH-EUR"}]})",
+            adapters::exchanges::build_okx_subscribe_json("books"),
             "ping");
 
         auto kraken_client = std::make_shared<adapters::network::WsClient>(
@@ -149,10 +189,10 @@ int main() {
         kraken_client_weak = kraken_client;
 
         kraken_client->set_intervals(std::chrono::seconds{10}, std::chrono::seconds{20});
-        const std::string kraken_sub =
-            std::string(R"({"method":"subscribe","params":{"channel":"book","symbol":["BTC/EUR","ETH/EUR"],"depth":)") +
-            std::to_string(KRAKEN_BOOK_DEPTH) + R"(,"snapshot":true}})";
-        kraken_client->run("ws.kraken.com", "443", "/v2", kraken_sub, R"({"method":"ping"})");
+        kraken_client->run(
+            "ws.kraken.com", "443", "/v2",
+            adapters::exchanges::build_kraken_subscribe_json(KRAKEN_BOOK_DEPTH),
+            R"({"method":"ping"})");
 
         std::cout << "connecting to OKX and Kraken...\n";
         ioc.run();

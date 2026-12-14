@@ -1,7 +1,9 @@
 #include "adapters/console/tick_printer.hpp"
+#include "adapters/exchanges/crc32.hpp"
 #include "adapters/exchanges/fixed_point_parser.hpp"
 #include "adapters/exchanges/kraken_parser.hpp"
 #include "adapters/exchanges/okx_parser.hpp"
+#include "adapters/exchanges/symbol_map.hpp"
 #include "adapters/network/ws_client.hpp"
 #include "domain/order_book.hpp"
 #include "domain/ports.hpp"
@@ -68,9 +70,13 @@ void check_eq(T actual, T expected, const char* name) {
 // ============================================================================
 // 1. domain/order_book.hpp compile-time & runtime layout checks
 // ============================================================================
+constexpr std::size_t EXPECTED_TICK_SIZE =
+    24 + 2 * domain::BOOK_DEPTH * sizeof(domain::PriceLevel);
+constexpr std::size_t EXPECTED_ASKS_OFFSET =
+    24 + domain::BOOK_DEPTH * sizeof(domain::PriceLevel);
 static_assert(sizeof(domain::PriceLevel) == 16, "PriceLevel must be 16 bytes");
 static_assert(alignof(domain::PriceLevel) == 8, "PriceLevel alignment must be 8");
-static_assert(sizeof(domain::OrderBookTick) == 344, "OrderBookTick must be 344 bytes");
+static_assert(sizeof(domain::OrderBookTick) == EXPECTED_TICK_SIZE, "OrderBookTick must be 344 bytes");
 static_assert(alignof(domain::OrderBookTick) == 8, "OrderBookTick alignment must be 8");
 static_assert(std::is_trivially_copyable_v<domain::OrderBookTick>,
               "OrderBookTick must be trivially copyable");
@@ -82,7 +88,8 @@ static_assert(std::is_standard_layout_v<domain::OrderBookTick>,
 void test_order_book_layout() {
     std::cout << "\n--- OrderBookTick Layout Tests ---\n";
     check_eq(sizeof(domain::PriceLevel), std::size_t{16}, "sizeof(PriceLevel) == 16");
-    check_eq(sizeof(domain::OrderBookTick), std::size_t{344}, "sizeof(OrderBookTick) == 344");
+    check_eq(sizeof(domain::OrderBookTick), EXPECTED_TICK_SIZE,
+             "sizeof(OrderBookTick) == 24 + 2 * BOOK_DEPTH * 16");
     check_eq(alignof(domain::OrderBookTick), std::size_t{8}, "alignof(OrderBookTick) == 8");
     check(std::is_trivially_copyable_v<domain::OrderBookTick>, "OrderBookTick is trivially copyable");
     check(std::is_trivially_copyable_v<domain::ArbitrageSignal>, "ArbitrageSignal is trivially copyable");
@@ -104,7 +111,8 @@ void test_order_book_layout() {
     check_eq(offsetof(domain::OrderBookTick, local_recv_ts_ns), std::size_t{8}, "offsetof(local_recv_ts_ns) == 8");
     check_eq(offsetof(domain::OrderBookTick, exchange_ts_ms), std::size_t{16}, "offsetof(exchange_ts_ms) == 16");
     check_eq(offsetof(domain::OrderBookTick, bids), std::size_t{24}, "offsetof(bids) == 24");
-    check_eq(offsetof(domain::OrderBookTick, asks), std::size_t{184}, "offsetof(asks) == 184");
+    check_eq(offsetof(domain::OrderBookTick, asks), EXPECTED_ASKS_OFFSET,
+             "offsetof(asks) == 24 + BOOK_DEPTH * 16");
 }
 
 // ============================================================================
@@ -430,58 +438,95 @@ void test_fixed_point_parser() {
 }
 
 // ============================================================================
-// 4. OkxBooks5Parser tests
+// 4. OkxBookParser tests (stateful "books" channel, 400 levels)
 // ============================================================================
+struct OkxLevelStr {
+    std::string price;
+    std::string qty;
+};
+
+std::string build_okx_book_json(
+    std::string_view action,
+    std::string_view inst_id,
+    const std::vector<OkxLevelStr>& bids,
+    const std::vector<OkxLevelStr>& asks,
+    int64_t seq_id,
+    int64_t prev_seq_id,
+    std::string_view ts = "1733952000123",
+    std::string_view channel = "books") {
+    std::ostringstream oss;
+    oss << R"({"arg":{"channel":")" << channel << R"(","instId":")" << inst_id
+        << R"("},"action":")" << action << R"(","data":[{"asks":[)";
+    for (std::size_t i = 0; i < asks.size(); ++i) {
+        if (i > 0) oss << ',';
+        oss << R"([")" << asks[i].price << R"(",")" << asks[i].qty << R"(","0","1"])";
+    }
+    oss << R"(],"bids":[)";
+    for (std::size_t i = 0; i < bids.size(); ++i) {
+        if (i > 0) oss << ',';
+        oss << R"([")" << bids[i].price << R"(",")" << bids[i].qty << R"(","0","1"])";
+    }
+    oss << R"(],"ts":")" << ts << R"(","checksum":0)"
+        << R"(,"prevSeqId":)" << prev_seq_id << R"(,"seqId":)" << seq_id << "}]}";
+    return oss.str();
+}
+
 void test_okx_parser() {
     using namespace adapters::exchanges;
     using namespace domain;
-    std::cout << "\n--- OkxBooks5Parser Tests ---\n";
+    std::cout << "\n--- OkxBookParser Tests ---\n";
 
-    OkxBooks5Parser parser;
+    check(sizeof(OkxBookParser) < 4096,
+          "OkxBookParser stays compact on stack (books_ heap-allocated)");
 
-    // 4.1 Valid books5 frame with 5 levels
+    // 4.1 Full lifecycle: snapshot -> add/update -> delete via "0" & "0.0" -> subsequent update
     {
-        const std::string_view valid_5 = R"({
-            "arg": {"channel": "books5", "instId": "BTC-EUR"},
-            "data": [{
-                "asks": [
-                    ["84210.1", "0.5", "0", "3"],
-                    ["84210.25", "1.25", "0", "2"],
-                    ["84211.000000001", "2.000000009", "0", "1"],
-                    ["84212", "0.01", "0", "1"],
-                    ["84215.5", "3.5", "0", "4"]
-                ],
-                "bids": [
-                    ["84209.9", "0.75", "0", "2"],
-                    ["84209.500000009", "1.5", "0", "3"],
-                    ["84208", "2.0", "0", "1"],
-                    ["84207.12345678", "0.12345678", "0", "1"],
-                    ["84205.0", "5.0", "0", "5"]
-                ],
-                "instId": "BTC-EUR",
-                "ts": "1733952000123"
-            }]
-        })";
+        int invalidated_calls = 0;
+        OkxBookParser parser([&](SymbolID) { ++invalidated_calls; });
 
-        auto tick = parser.parse(valid_5, 999'888'777);
-        check(tick.has_value(), "valid 5-level books5 parses");
+        const std::vector<OkxLevelStr> snap_asks = {
+            {"84210.1", "0.5"},
+            {"84210.25", "1.25"},
+            {"84211.000000001", "2.000000009"},
+            {"84212", "0.01"},
+            {"84215.5", "3.5"}
+        };
+        const std::vector<OkxLevelStr> snap_bids = {
+            {"84209.9", "0.75"},
+            {"84209.500000009", "1.5"},
+            {"84208", "2.0"},
+            {"84207.12345678", "0.12345678"},
+            {"84205.0", "5.0"}
+        };
+
+        // Update before snapshot is ignored cleanly without firing on_invalidated
+        check(!parser.parse(
+                   build_okx_book_json("update", "BTC-EUR", {{"84209.9", "1.0"}}, {}, 101, 100),
+                   999'888'000)
+                   .has_value(),
+              "OKX lifecycle: update before snapshot ignored cleanly");
+        check_eq(invalidated_calls, 0, "OKX lifecycle: ignored pre-snapshot update does not invalidate");
+
+        auto tick = parser.parse(
+            build_okx_book_json("snapshot", "BTC-EUR", snap_bids, snap_asks, 100, -1, "1733952000123"),
+            999'888'777);
+        check(tick.has_value(), "OKX lifecycle: 5-level snapshot parses");
         if (tick) {
-            check(tick->exchange == ExchangeID::OKX, "valid 5-level exchange == OKX");
-            check(tick->symbol == SymbolID::BTCEUR, "valid 5-level symbol == BTCEUR");
-            check_eq(tick->local_recv_ts_ns, int64_t{999'888'777}, "valid 5-level local_recv_ts_ns");
-            check_eq(tick->exchange_ts_ms, int64_t{1'733'952'000'123}, "valid 5-level exchange_ts_ms");
-            check_eq(static_cast<int>(tick->ask_count), 5, "valid 5-level ask_count == 5");
-            check_eq(static_cast<int>(tick->bid_count), 5, "valid 5-level bid_count == 5");
-
-            check_eq(tick->asks[0].price, int64_t{8'421'010'000'000}, "asks[0].price exact");
-            check_eq(tick->asks[0].qty, int64_t{50'000'000}, "asks[0].qty exact");
+            check(tick->exchange == ExchangeID::OKX, "OKX lifecycle: exchange == OKX");
+            check(tick->symbol == SymbolID::BTCEUR, "OKX lifecycle: symbol == BTCEUR");
+            check_eq(tick->local_recv_ts_ns, int64_t{999'888'777}, "OKX lifecycle: local_recv_ts_ns");
+            check_eq(tick->exchange_ts_ms, int64_t{1'733'952'000'123}, "OKX lifecycle: exchange_ts_ms");
+            check_eq(static_cast<int>(tick->ask_count), 5, "OKX lifecycle: snap ask_count == 5");
+            check_eq(static_cast<int>(tick->bid_count), 5, "OKX lifecycle: snap bid_count == 5");
+            check_eq(tick->asks[0].price, int64_t{8'421'010'000'000}, "OKX lifecycle: asks[0].price exact");
+            check_eq(tick->asks[0].qty, int64_t{50'000'000}, "OKX lifecycle: asks[0].qty exact");
             // asks[2] has 9th decimal digit -> price ceils, qty floors
-            check_eq(tick->asks[2].price, int64_t{8'421'100'000'001}, "asks[2].price ceils on 9th digit");
-            check_eq(tick->asks[2].qty, int64_t{200'000'000}, "asks[2].qty floors on 9th digit");
+            check_eq(tick->asks[2].price, int64_t{8'421'100'000'001}, "OKX lifecycle: asks[2].price ceils on 9th digit");
+            check_eq(tick->asks[2].qty, int64_t{200'000'000}, "OKX lifecycle: asks[2].qty floors on 9th digit");
             // bids[1] has 9th decimal digit -> price floors
-            check_eq(tick->bids[1].price, int64_t{8'420'950'000'000}, "bids[1].price floors on 9th digit");
-            check_eq(tick->bids[3].price, int64_t{8'420'712'345'678}, "bids[3].price exact 8 decimals");
-            check_eq(tick->bids[3].qty, int64_t{12'345'678}, "bids[3].qty exact 8 decimals");
+            check_eq(tick->bids[1].price, int64_t{8'420'950'000'000}, "OKX lifecycle: bids[1].price floors on 9th digit");
+            check_eq(tick->bids[3].price, int64_t{8'420'712'345'678}, "OKX lifecycle: bids[3].price exact 8 decimals");
+            check_eq(tick->bids[3].qty, int64_t{12'345'678}, "OKX lifecycle: bids[3].qty exact 8 decimals");
 
             // Also verify tick_printer formats uint8_t counts as digits, not raw ASCII bytes
             std::ostringstream captured;
@@ -493,49 +538,209 @@ void test_okx_parser() {
                       printed.find("BIDS (5):") != std::string::npos,
                   "tick_printer formats uint8_t counts as decimal numbers");
         }
-    }
 
-    // 4.2 Fewer than 5 levels + zero-qty filtering
-    {
-        const std::string_view partial = R"({
-            "arg": {"channel": "books5", "instId": "ETH-EUR"},
-            "data": [{
-                "asks": [
-                    ["3100.5", "0", "0", "0"],
-                    ["3101.0", "1.2", "0", "1"],
-                    ["3102.0", "0.00000000", "0", "0"],
-                    ["3103.0", "2.5", "0", "2"],
-                    ["3104.0", "0.5", "0", "1"]
-                ],
-                "bids": [
-                    ["3099.0", "4.0", "0", "2"],
-                    ["3098.0", "0", "0", "0"],
-                    ["3097.0", "0.000000001", "0", "1"],
-                    ["3096.0", "1.0", "0", "1"]
-                ],
-                "ts": "1733952000456"
-            }]
-        })";
-
-        auto tick = parser.parse(partial, 12345);
-        check(tick.has_value(), "partial frame with zero-qty levels parses");
-        if (tick) {
-            check(tick->symbol == SymbolID::ETHEUR, "partial frame symbol == ETHEUR");
-            check_eq(static_cast<int>(tick->ask_count), 3, "partial frame ask_count == 3 (zero-qty skipped)");
-            check_eq(static_cast<int>(tick->bid_count), 2, "partial frame bid_count == 2 (zero & sub-1e-8 qty skipped)");
-            check_eq(tick->asks[0].price, int64_t{310'100'000'000}, "partial frame asks[0] is first non-zero qty level");
-            check_eq(tick->bids[1].price, int64_t{309'600'000'000}, "partial frame bids[1] is second non-zero qty level");
+        // Incremental add (new best bid & ask) + qty modification
+        auto t2 = parser.parse(
+            build_okx_book_json(
+                "update", "BTC-EUR",
+                {{"84209.95", "0.40"}, {"84209.500000009", "2.50"}},
+                {{"84210.05", "0.30"}},
+                105, 100, "1733952000200"),
+            999'888'888);
+        check(t2.has_value(), "OKX lifecycle: incremental add/modify update parses");
+        if (t2) {
+            check_eq(static_cast<int>(t2->bid_count), 6, "OKX lifecycle: add bid_count == 6");
+            check_eq(static_cast<int>(t2->ask_count), 6, "OKX lifecycle: add ask_count == 6");
+            check_eq(t2->bids[0].price, int64_t{8'420'995'000'000}, "OKX lifecycle: new best bid sorted first");
+            check_eq(t2->bids[2].qty, int64_t{250'000'000}, "OKX lifecycle: existing bid qty updated");
+            check_eq(t2->asks[0].price, int64_t{8'421'005'000'000}, "OKX lifecycle: new best ask sorted first");
         }
+
+        // Level deletion via qty "0" (bid) and "0.0" (ask)
+        auto t3 = parser.parse(
+            build_okx_book_json(
+                "update", "BTC-EUR",
+                {{"84209.9", "0"}},
+                {{"84210.1", "0.0"}},
+                110, 105, "1733952000300"),
+            999'888'999);
+        check(t3.has_value(), "OKX lifecycle: delete via qty '0' and '0.0' parses");
+        if (t3) {
+            check_eq(static_cast<int>(t3->bid_count), 5, "OKX lifecycle: post-delete bid_count == 5");
+            check_eq(static_cast<int>(t3->ask_count), 5, "OKX lifecycle: post-delete ask_count == 5");
+            check_eq(t3->bids[0].price, int64_t{8'420'995'000'000}, "OKX lifecycle: bids[0] retained");
+            check_eq(t3->bids[1].price, int64_t{8'420'950'000'000}, "OKX lifecycle: bids[1] shifted up");
+            check_eq(t3->asks[0].price, int64_t{8'421'005'000'000}, "OKX lifecycle: asks[0] retained");
+            check_eq(t3->asks[1].price, int64_t{8'421'025'000'000}, "OKX lifecycle: asks[1] shifted up");
+        }
+        check_eq(invalidated_calls, 0, "OKX lifecycle: zero invalidations");
     }
 
-    // 4.3 Control frames: subscribe & error
+    // 4.2 seqId / prevSeqId: normal progression, no-op keepalive, gap & non-advancing invalidation, recovery
     {
+        int invalidated_calls = 0;
+        SymbolID last_inv_sym = SymbolID::Count;
+        OkxBookParser parser([&](SymbolID sym) {
+            ++invalidated_calls;
+            last_inv_sym = sym;
+        });
+
+        const std::vector<OkxLevelStr> bids = {{"3100.0", "1.0"}};
+        const std::vector<OkxLevelStr> asks = {{"3101.0", "2.0"}};
+
+        check(parser.parse(build_okx_book_json("snapshot", "ETH-EUR", bids, asks, 500, -1), 10)
+                  .has_value(),
+              "OKX seq: initial snapshot (seqId=500, checksum=0) loaded");
+
+        // No-op keepalive: prevSeqId == seqId == last_seq_id -> returns nullopt without invalidating
+        check(!parser.parse(build_okx_book_json("update", "ETH-EUR", {}, {}, 500, 500), 11)
+                   .has_value(),
+              "OKX seq: no-op keepalive (prevSeqId == seqId == 500) returns nullopt");
+        check_eq(invalidated_calls, 0, "OKX seq: no-op keepalive does not invalidate");
+
+        // Normal update after keepalive succeeds
+        check(parser.parse(
+                  build_okx_book_json("update", "ETH-EUR", {{"3100.5", "1.5"}}, {}, 505, 500), 12)
+                  .has_value(),
+              "OKX seq: normal update after keepalive (500 -> 505) succeeds");
+
+        // Sequence gap: prevSeqId=506 != last_seq_id=505 -> invalidates once
+        check(!parser.parse(
+                   build_okx_book_json("update", "ETH-EUR", {{"3100.5", "2.0"}}, {}, 510, 506), 13)
+                   .has_value(),
+              "OKX seq: sequence gap (expected prev=505, got 506) returns nullopt");
+        check_eq(invalidated_calls, 1, "OKX seq: sequence gap fires on_invalidated once");
+        check(last_inv_sym == SymbolID::ETHEUR, "OKX seq: invalidated symbol == ETHEUR");
+
+        // Subsequent update while invalidated is ignored without re-firing on_invalidated
+        check(!parser.parse(
+                   build_okx_book_json("update", "ETH-EUR", {{"3100.5", "3.0"}}, {}, 515, 510), 14)
+                   .has_value(),
+              "OKX seq: subsequent update ignored while awaiting snapshot");
+        check_eq(invalidated_calls, 1, "OKX seq: ignored update does not re-trigger on_invalidated");
+
+        // Recovery on fresh snapshot + subsequent update
+        check(parser.parse(build_okx_book_json("snapshot", "ETH-EUR", bids, asks, 600, -1), 15)
+                  .has_value(),
+              "OKX seq: fresh snapshot (seqId=600) recovers book");
+        check(parser.parse(
+                  build_okx_book_json("update", "ETH-EUR", {{"3100.5", "1.5"}}, {}, 601, 600), 16)
+                  .has_value(),
+              "OKX seq: update succeeds after snapshot recovery");
+
+        // Non-advancing seqId (seqId < prevSeqId) invalidates
+        check(!parser.parse(
+                   build_okx_book_json("update", "ETH-EUR", {{"3100.5", "2.0"}}, {}, 599, 601), 17)
+                   .has_value(),
+              "OKX seq: regressive seqId (599 < prev=601) returns nullopt");
+        check_eq(invalidated_calls, 2, "OKX seq: regressive seqId fires on_invalidated");
+    }
+
+    // 4.3 Deep book (> 50 levels & 400-level snapshot): Top-50 slicing and deep promotion
+    {
+        int invalidated_calls = 0;
+        OkxBookParser parser([&](SymbolID) { ++invalidated_calls; });
+
+        constexpr std::size_t DEPTH = 65;
+        std::vector<OkxLevelStr> bids65;
+        std::vector<OkxLevelStr> asks65;
+        bids65.reserve(DEPTH);
+        asks65.reserve(DEPTH);
+        for (int i = 0; i < static_cast<int>(DEPTH); ++i) {
+            bids65.push_back({std::to_string(10000 - i) + ".0", "1.0"});
+            asks65.push_back({std::to_string(10001 + i) + ".0", "1.0"});
+        }
+
+        auto t_snap = parser.parse(
+            build_okx_book_json("snapshot", "BTC-EUR", bids65, asks65, 1000, -1), 300);
+        check(t_snap.has_value(), "OKX deep: 65-level snapshot parses");
+        if (t_snap) {
+            check_eq(static_cast<int>(t_snap->bid_count), static_cast<int>(BOOK_DEPTH),
+                     "OKX deep: emitted bid_count capped at BOOK_DEPTH (50)");
+            check_eq(static_cast<int>(t_snap->ask_count), static_cast<int>(BOOK_DEPTH),
+                     "OKX deep: emitted ask_count capped at BOOK_DEPTH (50)");
+            check_eq(t_snap->bids[0].price, int64_t{10000} * PRICE_SCALE, "OKX deep: snap bids[0] == 10000");
+            check_eq(t_snap->bids[BOOK_DEPTH - 1].price, int64_t{9951} * PRICE_SCALE,
+                     "OKX deep: snap bids[49] == 9951");
+            check_eq(t_snap->asks[0].price, int64_t{10001} * PRICE_SCALE, "OKX deep: snap asks[0] == 10001");
+            check_eq(t_snap->asks[BOOK_DEPTH - 1].price, int64_t{10050} * PRICE_SCALE,
+                     "OKX deep: snap asks[49] == 10050");
+        }
+
+        // Deep update at index 55 (outside Top-50 tick)
+        auto t_deep = parser.parse(
+            build_okx_book_json(
+                "update", "BTC-EUR",
+                {{bids65[55].price, "7.5"}},
+                {{asks65[55].price, "8.25"}},
+                1001, 1000),
+            301);
+        check(t_deep.has_value(), "OKX deep: update beyond top-50 parses cleanly");
+
+        // Delete top 15 levels -> levels 15..64 (including modified index 55) promote into Top-50 tick
+        std::vector<OkxLevelStr> del15_bids;
+        std::vector<OkxLevelStr> del15_asks;
+        del15_bids.reserve(15);
+        del15_asks.reserve(15);
+        for (std::size_t i = 0; i < 15; ++i) {
+            del15_bids.push_back({bids65[i].price, "0"});
+            del15_asks.push_back({asks65[i].price, "0"});
+        }
+
+        auto t_del = parser.parse(
+            build_okx_book_json("update", "BTC-EUR", del15_bids, del15_asks, 1002, 1001),
+            302);
+        check(t_del.has_value(), "OKX deep: deleting top 15 promotes deeper levels cleanly");
+        if (t_del) {
+            check_eq(static_cast<int>(t_del->bid_count), static_cast<int>(BOOK_DEPTH),
+                     "OKX deep: post-del15 bid_count remains BOOK_DEPTH (50)");
+            check_eq(static_cast<int>(t_del->ask_count), static_cast<int>(BOOK_DEPTH),
+                     "OKX deep: post-del15 ask_count remains BOOK_DEPTH (50)");
+            check_eq(t_del->bids[0].price, int64_t{9985} * PRICE_SCALE, "OKX deep: promoted bids[0] == 9985");
+            check_eq(t_del->bids[40].price, int64_t{9945} * PRICE_SCALE, "OKX deep: promoted bids[40] == 9945");
+            check_eq(t_del->bids[40].qty, int64_t{750'000'000}, "OKX deep: promoted bids[40] retains deep qty 7.5");
+            check_eq(t_del->bids[BOOK_DEPTH - 1].price, int64_t{9936} * PRICE_SCALE,
+                     "OKX deep: promoted bids[49] == 9936 (from index 64)");
+            check_eq(t_del->asks[0].price, int64_t{10016} * PRICE_SCALE, "OKX deep: promoted asks[0] == 10016");
+            check_eq(t_del->asks[40].price, int64_t{10056} * PRICE_SCALE, "OKX deep: promoted asks[40] == 10056");
+            check_eq(t_del->asks[40].qty, int64_t{825'000'000}, "OKX deep: promoted asks[40] retains deep qty 8.25");
+            check_eq(t_del->asks[BOOK_DEPTH - 1].price, int64_t{10065} * PRICE_SCALE,
+                     "OKX deep: promoted asks[49] == 10065 (from index 64)");
+        }
+
+        // Full 400-level OKX snapshot stress test
+        std::vector<OkxLevelStr> bids400;
+        std::vector<OkxLevelStr> asks400;
+        bids400.reserve(400);
+        asks400.reserve(400);
+        for (int i = 0; i < 400; ++i) {
+            bids400.push_back({std::to_string(50000 - i) + ".5", "1.25"});
+            asks400.push_back({std::to_string(50001 + i) + ".5", "2.5"});
+        }
+        auto t400 = parser.parse(
+            build_okx_book_json("snapshot", "SOL-USDC", bids400, asks400, 2000, -1),
+            303);
+        check(t400.has_value(), "OKX deep: full 400-level snapshot parses cleanly");
+        if (t400) {
+            check_eq(static_cast<int>(t400->bid_count), static_cast<int>(BOOK_DEPTH),
+                     "OKX deep: 400-level snapshot bid_count capped at 50");
+            check_eq(static_cast<int>(t400->ask_count), static_cast<int>(BOOK_DEPTH),
+                     "OKX deep: 400-level snapshot ask_count capped at 50");
+        }
+        check_eq(invalidated_calls, 0, "OKX deep: zero invalidations across 65- and 400-level tests");
+    }
+
+    // 4.4 Control frames, error logging, reversed JSON field order, and reset()
+    {
+        int invalidated_calls = 0;
+        OkxBookParser parser([&](SymbolID) { ++invalidated_calls; });
+
         const std::string_view sub_ack = R"({
             "event": "subscribe",
-            "arg": {"channel": "books5", "instId": "BTC-EUR"},
+            "arg": {"channel": "books", "instId": "BTC-EUR"},
             "connId": "a4d3ae55"
         })";
-        check(!parser.parse(sub_ack, 1).has_value(), "subscribe control frame ignored cleanly");
+        check(!parser.parse(sub_ack, 1).has_value(), "OKX control: subscribe ack ignored cleanly");
 
         const std::string_view err_frame = R"({
             "event": "error",
@@ -547,253 +752,157 @@ void test_okx_parser() {
         auto* old_cerr = std::cerr.rdbuf(err_capture.rdbuf());
         auto err_res = parser.parse(err_frame, 2);
         std::cerr.rdbuf(old_cerr);
+        check(!err_res.has_value(), "OKX control: error frame returns nullopt");
+        check(err_capture.str().find("code=60012") != std::string::npos &&
+                  err_capture.str().find("Invalid request") != std::string::npos,
+              "OKX control: error frame logs code and msg to stderr", err_capture.str());
 
-        check(!err_res.has_value(), "error control frame returns nullopt");
-        const std::string err_log = err_capture.str();
-        check(err_log.find("code=60012") != std::string::npos &&
-                  err_log.find("Invalid request") != std::string::npos,
-              "error control frame logs code and msg to stderr", err_log);
-
-        // Error frame with missing code/msg fields
         std::ostringstream err_capture2;
         old_cerr = std::cerr.rdbuf(err_capture2.rdbuf());
         auto err_res2 = parser.parse(R"({"event":"error"})", 3);
         std::cerr.rdbuf(old_cerr);
-        check(!err_res2.has_value(), "error frame without code/msg returns nullopt");
+        check(!err_res2.has_value(), "OKX control: error frame without code/msg returns nullopt");
         check(err_capture2.str().find("code=unknown") != std::string::npos &&
                   err_capture2.str().find("no message") != std::string::npos,
-              "error frame without code/msg falls back to unknown/no message", err_capture2.str());
-    }
+              "OKX control: error frame without code/msg falls back to unknown/no message", err_capture2.str());
 
-    // Helper to run potentially-crashing parser inputs in a forked child so the
-    // full test suite completes and reports exact crash signals as failures.
-    auto check_parse_nullopt_isolated = [&](std::string_view input, int64_t ts, const char* name) {
-        std::cout.flush();
-        std::cerr.flush();
-        const pid_t pid = ::fork();
-        if (pid == 0) {
-            auto res = parser.parse(input, ts);
-            ::_exit(res.has_value() ? 2 : 0);
-        }
-        int status = 0;
-        ::waitpid(pid, &status, 0);
-        if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
-            check(true, name);
-        } else if (WIFSIGNALED(status)) {
-            std::ostringstream oss;
-            oss << "process crashed with signal " << WTERMSIG(status);
-            check(false, name, oss.str());
-        } else {
-            std::ostringstream oss;
-            oss << "unexpected exit status " << WEXITSTATUS(status);
-            check(false, name, oss.str());
-        }
-    };
-
-    // 4.4 Malformed JSON, wrong channel, unknown instId, empty bids/asks
-    {
-        check_parse_nullopt_isolated("{not valid json", 10, "malformed JSON ('{not valid json') returns nullopt");
-        check_parse_nullopt_isolated(R"({"event":"error", bad})", 10,
-                                     "malformed error frame returns nullopt");
-        check_parse_nullopt_isolated(R"({"arg":{"channel":"books5","instId":"BTC-EUR"},"data":[{bad}]})", 10,
-                                     "malformed data object returns nullopt");
-        check(!parser.parse("", 11).has_value(), "empty string returns nullopt");
-        check(!parser.parse("[]", 12).has_value(), "top-level array returns nullopt");
-        check(!parser.parse("null", 13).has_value(), "top-level null returns nullopt");
-
-        const std::string_view wrong_channel = R"({
-            "arg": {"channel": "books", "instId": "BTC-EUR"},
-            "data": [{"asks": [["100", "1", "0", "1"]], "bids": [["99", "1", "0", "1"]], "ts": "1"}]
-        })";
-        check(!parser.parse(wrong_channel, 14).has_value(), "wrong channel ('books') returns nullopt");
-
-        const std::string_view unknown_inst = R"({
-            "arg": {"channel": "books5", "instId": "DOGE-EUR"},
-            "data": [{"asks": [["0.1", "10", "0", "1"]], "bids": [["0.09", "10", "0", "1"]], "ts": "1"}]
-        })";
-        check(!parser.parse(unknown_inst, 15).has_value(), "unknown instId returns nullopt");
-
-        const std::string_view empty_bids = R"({
-            "arg": {"channel": "books5", "instId": "BTC-EUR"},
-            "data": [{"asks": [["100", "1", "0", "1"]], "bids": [], "ts": "1"}]
-        })";
-        check(!parser.parse(empty_bids, 16).has_value(), "empty bids array returns nullopt");
-
-        const std::string_view empty_asks = R"({
-            "arg": {"channel": "books5", "instId": "BTC-EUR"},
-            "data": [{"asks": [], "bids": [["99", "1", "0", "1"]], "ts": "1"}]
-        })";
-        check(!parser.parse(empty_asks, 17).has_value(), "empty asks array returns nullopt");
-
-        const std::string_view all_zero_qty = R"({
-            "arg": {"channel": "books5", "instId": "BTC-EUR"},
-            "data": [{"asks": [["100", "0", "0", "0"]], "bids": [["99", "1", "0", "1"]], "ts": "1"}]
-        })";
-        check(!parser.parse(all_zero_qty, 18).has_value(), "all-zero-qty asks returns nullopt");
-    }
-
-    // 4.5 Oversized JSON payload (> 4096 bytes) to verify padded_buf_ dynamic resizing
-    {
-        std::string huge_json = R"({"arg":{"channel":"books5","instId":"SOL-USDC","padding":")";
-        huge_json.append(8192, 'x');
-        huge_json += R"("},"data":[{"asks":[["150.25","10.5","0","2"]],"bids":[["150.20","8.25","0","1"]],"ts":"1733952000999"}]})";
-        check(huge_json.size() > 8192, "oversized payload size > 8192 bytes");
-
-        auto tick = parser.parse(huge_json, 424242);
-        check(tick.has_value(), "oversized payload (>4096B) parses cleanly after buffer resize");
-        if (tick) {
-            check(tick->symbol == SymbolID::SOLUSDC, "oversized payload symbol == SOLUSDC");
-            check_eq(static_cast<int>(tick->ask_count), 1, "oversized payload ask_count == 1");
-            check_eq(static_cast<int>(tick->bid_count), 1, "oversized payload bid_count == 1");
-            check_eq(tick->asks[0].price, int64_t{15'025'000'000}, "oversized payload asks[0].price");
-            check_eq(tick->bids[0].price, int64_t{15'020'000'000}, "oversized payload bids[0].price");
-            check_eq(tick->exchange_ts_ms, int64_t{1'733'952'000'999}, "oversized payload ts");
-        }
-    }
-
-    // 4.6 Extra edge cases: >BOOK_DEPTH levels, reversed key order, trailing-garbage ts, non-string event
-    {
-        // More than 10 levels (BOOK_DEPTH == 10) + reversed key order ("ts", "bids", "asks")
-        const std::string_view over_depth = R"({
-            "data": [{
-                "ts": "1733952001000",
-                "bids": [
-                    ["100","1","0","1"],["99","1","0","1"],["98","1","0","1"],
-                    ["97","1","0","1"],["96","1","0","1"],["95","1","0","1"],
-                    ["94","1","0","1"],["93","1","0","1"],["92","1","0","1"],
-                    ["91","1","0","1"],["90","1","0","1"],["89","1","0","1"]
-                ],
-                "asks": [
-                    ["101","1","0","1"],["102","1","0","1"],["103","1","0","1"],
-                    ["104","1","0","1"],["105","1","0","1"],["106","1","0","1"],
-                    ["107","1","0","1"],["108","1","0","1"],["109","1","0","1"],
-                    ["110","1","0","1"],["111","1","0","1"],["112","1","0","1"]
-                ]
-            }],
-            "arg": {"extra": 123, "instId": "BTC-USDC", "channel": "books5"}
-        })";
-        auto tick = parser.parse(over_depth, 777);
-        check(tick.has_value(), "reversed field order + >BOOK_DEPTH levels parses");
-        if (tick) {
-            check(tick->symbol == SymbolID::BTCUSDC, "reversed frame symbol == BTCUSDC");
-            check_eq(static_cast<int>(tick->ask_count), static_cast<int>(BOOK_DEPTH), "ask_count capped at BOOK_DEPTH");
-            check_eq(static_cast<int>(tick->bid_count), static_cast<int>(BOOK_DEPTH), "bid_count capped at BOOK_DEPTH");
-            check_eq(tick->exchange_ts_ms, int64_t{1'733'952'001'000}, "reversed frame ts parsed");
+        // Reversed key order ("data" before "action" and "arg", fields reversed inside data[0])
+        const std::string rev_json =
+            R"({"data":[{"ts":"1733952001000","bids":[["99.0","1.0","0","1"]],"asks":[["101.0","2.0","0","1"]],"checksum":0,"seqId":77,"prevSeqId":-1}],"action":"snapshot","arg":{"instId":"BTC-USDC","channel":"books"}})";
+        auto t_rev = parser.parse(rev_json, 777);
+        check(t_rev.has_value(), "OKX reversed field order snapshot parses");
+        if (t_rev) {
+            check(t_rev->symbol == SymbolID::BTCUSDC, "OKX reversed frame symbol == BTCUSDC");
+            check_eq(t_rev->exchange_ts_ms, int64_t{1'733'952'001'000}, "OKX reversed frame ts parsed");
         }
 
-        // Trailing garbage in ts & negative ts check (diagnostic)
-        const std::string_view dirty_ts = R"({
-            "arg": {"channel": "books5", "instId": "SOL-EUR"},
-            "data": [{"asks": [["100","1","0","1"]], "bids": [["99","1","0","1"]], "ts": "12345abc"}]
-        })";
-        auto tick_dirty_ts = parser.parse(dirty_ts, 888);
-        std::cout << "[INFO] dirty ts '12345abc' parsed exchange_ts_ms="
-                  << (tick_dirty_ts ? tick_dirty_ts->exchange_ts_ms : -1) << '\n';
-
-        const std::string_view neg_ts = R"({
-            "arg": {"channel": "books5", "instId": "SOL-EUR"},
-            "data": [{"asks": [["100","1","0","1"]], "bids": [["99","1","0","1"]], "ts": "-500"}]
-        })";
-        auto tick_neg_ts = parser.parse(neg_ts, 889);
-        std::cout << "[INFO] negative ts '-500' parsed exchange_ts_ms="
-                  << (tick_neg_ts ? tick_neg_ts->exchange_ts_ms : -1) << '\n';
-
-        // Non-string "event" field
-        const std::string_view non_str_event = R"({"event": 42, "arg": {"channel": "books5", "instId": "SOL-EUR"}})";
-        check(!parser.parse(non_str_event, 890).has_value(), "non-string event returns nullopt safely");
+        // reset() clears local book so subsequent update is ignored without invalidating
+        parser.reset();
+        check(!parser.parse(
+                   build_okx_book_json("update", "BTC-USDC", {{"99.0", "2.0"}}, {}, 78, 77), 778)
+                   .has_value(),
+              "OKX reset: update ignored after reset()");
+        check_eq(invalidated_calls, 0, "OKX control & reset: zero invalidations");
     }
 
-    // 4.7 Hardened invariants: crossed/locked book, strict ordering, and malformed level rejection
+    // 4.5 Malformed JSON, wrong channel, unknown instId, crossed/locked book, dirty inputs
     {
+        OkxBookParser parser;
+        auto check_parse_nullopt_isolated = [&](std::string_view input, int64_t ts, const char* name) {
+            std::cout.flush();
+            std::cerr.flush();
+            const pid_t pid = ::fork();
+            if (pid == 0) {
+                auto res = parser.parse(input, ts);
+                ::_exit(res.has_value() ? 2 : 0);
+            }
+            int status = 0;
+            ::waitpid(pid, &status, 0);
+            if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+                check(true, name);
+            } else if (WIFSIGNALED(status)) {
+                std::ostringstream oss;
+                oss << "process crashed with signal " << WTERMSIG(status);
+                check(false, name, oss.str());
+            } else {
+                std::ostringstream oss;
+                oss << "unexpected exit status " << WEXITSTATUS(status);
+                check(false, name, oss.str());
+            }
+        };
+
+        check_parse_nullopt_isolated("{not valid json", 10, "OKX malformed JSON ('{not valid json') returns nullopt");
+        check_parse_nullopt_isolated(R"({"event":"error", bad})", 10, "OKX malformed error frame returns nullopt");
+        check_parse_nullopt_isolated(
+            R"({"arg":{"channel":"books","instId":"BTC-EUR"},"action":"snapshot","data":[{bad}]})", 10,
+            "OKX malformed data object returns nullopt");
+        check(!parser.parse("", 11).has_value(), "OKX empty string returns nullopt");
+        check(!parser.parse("[]", 12).has_value(), "OKX top-level array returns nullopt");
+        check(!parser.parse("null", 13).has_value(), "OKX top-level null returns nullopt");
+        check(!parser.parse(R"({"event":42,"arg":{"channel":"books","instId":"SOL-EUR"}})", 14).has_value(),
+              "OKX non-string event returns nullopt safely");
+
+        check(!parser.parse(
+                   build_okx_book_json("snapshot", "BTC-EUR", {{"99.0", "1.0"}}, {{"100.0", "1.0"}},
+                                       1, -1, "1", "books5"),
+                   15)
+                   .has_value(),
+              "OKX wrong channel ('books5') returns nullopt");
+        check(!parser.parse(
+                   build_okx_book_json("snapshot", "DOGE-EUR", {{"0.09", "10"}}, {{"0.1", "10"}}, 1, -1),
+                   16)
+                   .has_value(),
+              "OKX unknown instId returns nullopt");
+
+        // Invalidation checks on malformed / invalid book frames
+        auto check_rejects_and_invalidates = [&](std::string_view frame, const char* name) {
+            int inv = 0;
+            OkxBookParser p([&](SymbolID) { ++inv; });
+            check(!p.parse(frame, 900).has_value(), name);
+            check_eq(inv, 1, (std::string(name) + " (fires on_invalidated)").c_str());
+        };
+
         // Crossed book (best bid > best ask)
-        const std::string_view crossed = R"({
-            "arg": {"channel": "books5", "instId": "BTC-EUR"},
-            "data": [{"asks": [["100.0","1.0","0","1"]], "bids": [["101.0","1.0","0","1"]], "ts": "1"}]
-        })";
-        check(!parser.parse(crossed, 901).has_value(), "OKX rejects crossed book (bid > ask)");
+        check_rejects_and_invalidates(
+            build_okx_book_json("snapshot", "BTC-EUR", {{"101.0", "1.0"}}, {{"100.0", "1.0"}}, 1, -1),
+            "OKX rejects crossed book (bid > ask)");
 
         // Locked book (best bid == best ask)
-        const std::string_view locked = R"({
-            "arg": {"channel": "books5", "instId": "BTC-EUR"},
-            "data": [{"asks": [["100.0","1.0","0","1"]], "bids": [["100.0","1.0","0","1"]], "ts": "1"}]
-        })";
-        check(!parser.parse(locked, 902).has_value(), "OKX rejects locked book (bid == ask)");
+        check_rejects_and_invalidates(
+            build_okx_book_json("snapshot", "BTC-EUR", {{"100.0", "1.0"}}, {{"100.0", "1.0"}}, 1, -1),
+            "OKX rejects locked book (bid == ask)");
 
-        // Out-of-order asks (descending instead of ascending)
-        const std::string_view unsorted_asks = R"({
-            "arg": {"channel": "books5", "instId": "BTC-EUR"},
-            "data": [{"asks": [["102.0","1.0","0","1"],["101.0","1.0","0","1"]], "bids": [["99.0","1.0","0","1"]], "ts": "1"}]
-        })";
-        check(!parser.parse(unsorted_asks, 903).has_value(), "OKX rejects unsorted asks");
+        // Empty bids / asks / all-zero asks
+        check_rejects_and_invalidates(
+            build_okx_book_json("snapshot", "BTC-EUR", {}, {{"100.0", "1.0"}}, 1, -1),
+            "OKX rejects empty bids array");
+        check_rejects_and_invalidates(
+            build_okx_book_json("snapshot", "BTC-EUR", {{"99.0", "1.0"}}, {}, 1, -1),
+            "OKX rejects empty asks array");
+        check_rejects_and_invalidates(
+            build_okx_book_json("snapshot", "BTC-EUR", {{"99.0", "1.0"}}, {{"100.0", "0"}}, 1, -1),
+            "OKX rejects all-zero-qty asks");
 
-        // Duplicate ask price level
-        const std::string_view dup_asks = R"({
-            "arg": {"channel": "books5", "instId": "BTC-EUR"},
-            "data": [{"asks": [["101.0","1.0","0","1"],["101.0","2.0","0","1"]], "bids": [["99.0","1.0","0","1"]], "ts": "1"}]
-        })";
-        check(!parser.parse(dup_asks, 904).has_value(), "OKX rejects duplicate ask prices");
+        // Unsorted / duplicate snapshot levels
+        check_rejects_and_invalidates(
+            build_okx_book_json("snapshot", "BTC-EUR", {{"99.0", "1.0"}},
+                                {{"102.0", "1.0"}, {"101.0", "1.0"}}, 1, -1),
+            "OKX rejects unsorted snapshot asks");
+        check_rejects_and_invalidates(
+            build_okx_book_json("snapshot", "BTC-EUR", {{"99.0", "1.0"}},
+                                {{"101.0", "1.0"}, {"101.0", "2.0"}}, 1, -1),
+            "OKX rejects duplicate snapshot ask prices");
+        check_rejects_and_invalidates(
+            build_okx_book_json("snapshot", "BTC-EUR", {{"98.0", "1.0"}, {"99.0", "1.0"}},
+                                {{"101.0", "1.0"}}, 1, -1),
+            "OKX rejects unsorted snapshot bids");
+        check_rejects_and_invalidates(
+            build_okx_book_json("snapshot", "BTC-EUR", {{"99.0", "1.0"}, {"99.0", "2.0"}},
+                                {{"101.0", "1.0"}}, 1, -1),
+            "OKX rejects duplicate snapshot bid prices");
 
-        // Out-of-order bids (ascending instead of descending)
-        const std::string_view unsorted_bids = R"({
-            "arg": {"channel": "books5", "instId": "BTC-EUR"},
-            "data": [{"asks": [["101.0","1.0","0","1"]], "bids": [["98.0","1.0","0","1"],["99.0","1.0","0","1"]], "ts": "1"}]
-        })";
-        check(!parser.parse(unsorted_bids, 905).has_value(), "OKX rejects unsorted bids");
-
-        // Duplicate bid price level
-        const std::string_view dup_bids = R"({
-            "arg": {"channel": "books5", "instId": "BTC-EUR"},
-            "data": [{"asks": [["101.0","1.0","0","1"]], "bids": [["99.0","1.0","0","1"],["99.0","2.0","0","1"]], "ts": "1"}]
-        })";
-        check(!parser.parse(dup_bids, 906).has_value(), "OKX rejects duplicate bid prices");
-
-        // Malformed price string at level 0 must reject entire frame (not promote level 1)
-        const std::string_view bad_price = R"({
-            "arg": {"channel": "books5", "instId": "BTC-EUR"},
-            "data": [{"asks": [["bad","1.0","0","1"],["101.0","1.0","0","1"]], "bids": [["99.0","1.0","0","1"]], "ts": "1"}]
-        })";
-        check(!parser.parse(bad_price, 907).has_value(),
-              "OKX rejects entire frame on malformed price string");
-
-        // Malformed qty string at level 0 must reject entire frame (distinct from explicit qty == 0)
-        const std::string_view bad_qty = R"({
-            "arg": {"channel": "books5", "instId": "BTC-EUR"},
-            "data": [{"asks": [["101.0","oops","0","1"],["102.0","1.0","0","1"]], "bids": [["99.0","1.0","0","1"]], "ts": "1"}]
-        })";
-        check(!parser.parse(bad_qty, 908).has_value(),
-              "OKX rejects entire frame on malformed qty string");
-
-        // Negative qty string must reject entire frame
-        const std::string_view neg_qty = R"({
-            "arg": {"channel": "books5", "instId": "BTC-EUR"},
-            "data": [{"asks": [["101.0","-1.0","0","1"],["102.0","1.0","0","1"]], "bids": [["99.0","1.0","0","1"]], "ts": "1"}]
-        })";
-        check(!parser.parse(neg_qty, 909).has_value(),
-              "OKX rejects entire frame on negative qty string");
-
-        // Truncated level tuple (missing qty) rejects entire frame
-        const std::string_view short_level = R"({
-            "arg": {"channel": "books5", "instId": "BTC-EUR"},
-            "data": [{"asks": [["101.0"],["102.0","1.0","0","1"]], "bids": [["99.0","1.0","0","1"]], "ts": "1"}]
-        })";
-        check(!parser.parse(short_level, 910).has_value(),
-              "OKX rejects entire frame on truncated level tuple");
-
-        // Non-string numeric price in level rejects entire frame
-        const std::string_view non_str_price = R"({
-            "arg": {"channel": "books5", "instId": "BTC-EUR"},
-            "data": [{"asks": [[101.0,"1.0","0","1"],["102.0","1.0","0","1"]], "bids": [["99.0","1.0","0","1"]], "ts": "1"}]
-        })";
-        check(!parser.parse(non_str_price, 911).has_value(),
-              "OKX rejects entire frame on non-string level price");
-
-        // Non-array "asks" field rejects entire frame
-        const std::string_view bad_asks_type = R"({
-            "arg": {"channel": "books5", "instId": "BTC-EUR"},
-            "data": [{"asks": "oops", "bids": [["99.0","1.0","0","1"]], "ts": "1"}]
-        })";
-        check(!parser.parse(bad_asks_type, 912).has_value(),
-              "OKX rejects entire frame when asks is not an array");
+        // Malformed price/qty/types & missing seqId
+        check_rejects_and_invalidates(
+            R"({"arg":{"channel":"books","instId":"BTC-EUR"},"action":"snapshot","data":[{"asks":[["bad","1.0","0","1"]],"bids":[["99.0","1.0","0","1"]],"ts":"1","checksum":0,"seqId":1,"prevSeqId":-1}]})",
+            "OKX rejects malformed price string");
+        check_rejects_and_invalidates(
+            R"({"arg":{"channel":"books","instId":"BTC-EUR"},"action":"snapshot","data":[{"asks":[["101.0","oops","0","1"]],"bids":[["99.0","1.0","0","1"]],"ts":"1","checksum":0,"seqId":1,"prevSeqId":-1}]})",
+            "OKX rejects malformed qty string");
+        check_rejects_and_invalidates(
+            R"({"arg":{"channel":"books","instId":"BTC-EUR"},"action":"snapshot","data":[{"asks":[["101.0","-1.0","0","1"]],"bids":[["99.0","1.0","0","1"]],"ts":"1","checksum":0,"seqId":1,"prevSeqId":-1}]})",
+            "OKX rejects negative qty string");
+        check_rejects_and_invalidates(
+            R"({"arg":{"channel":"books","instId":"BTC-EUR"},"action":"snapshot","data":[{"asks":[["101.0"]],"bids":[["99.0","1.0","0","1"]],"ts":"1","checksum":0,"seqId":1,"prevSeqId":-1}]})",
+            "OKX rejects truncated level tuple");
+        check_rejects_and_invalidates(
+            R"({"arg":{"channel":"books","instId":"BTC-EUR"},"action":"snapshot","data":[{"asks":[[101.0,"1.0","0","1"]],"bids":[["99.0","1.0","0","1"]],"ts":"1","checksum":0,"seqId":1,"prevSeqId":-1}]})",
+            "OKX rejects non-string level price");
+        check_rejects_and_invalidates(
+            R"({"arg":{"channel":"books","instId":"BTC-EUR"},"action":"snapshot","data":[{"asks":"oops","bids":[["99.0","1.0","0","1"]],"ts":"1","checksum":0,"seqId":1,"prevSeqId":-1}]})",
+            "OKX rejects non-array asks field");
+        check_rejects_and_invalidates(
+            R"({"arg":{"channel":"books","instId":"BTC-EUR"},"action":"snapshot","data":[{"asks":[["101.0","1.0","0","1"]],"bids":[["99.0","1.0","0","1"]],"ts":"1","checksum":0}]})",
+            "OKX rejects snapshot missing seqId");
     }
 }
 
@@ -892,8 +1001,13 @@ void test_kraken_parser() {
     using namespace domain;
     std::cout << "\n--- KrakenBookParser Tests ---\n";
 
-    // 5.1 Independent IEEE 802.3 CRC32 golden vector check
+    // 5.1 Independent IEEE 802.3 CRC32 golden vector check (shared helper + Kraken alias)
     {
+        const uint32_t shared_vec =
+            adapters::exchanges::crc32_update(0xFFFFFFFFU, "123456789") ^ 0xFFFFFFFFU;
+        check_eq(shared_vec, uint32_t{0xCBF43926U},
+                 "Shared crc32_update matches IEEE 802.3 standard vector ('123456789')");
+
         const uint32_t check_vec =
             KrakenBookParser::crc32_update(0xFFFFFFFFU, "123456789") ^ 0xFFFFFFFFU;
         check_eq(check_vec, uint32_t{0xCBF43926U},
@@ -1340,10 +1454,12 @@ void test_kraken_parser() {
             build_kraken_book_json("snapshot", "SOL/USDC", bids25, asks25, snap25_crc), 700);
         check(t_snap.has_value(), "Kraken depth=25: snapshot with 25 levels parses");
         if (t_snap) {
-            check_eq(static_cast<int>(t_snap->bid_count), static_cast<int>(BOOK_DEPTH),
-                     "Kraken depth=25: tick bid_count capped at BOOK_DEPTH (10)");
-            check_eq(static_cast<int>(t_snap->ask_count), static_cast<int>(BOOK_DEPTH),
-                     "Kraken depth=25: tick ask_count capped at BOOK_DEPTH (10)");
+            const int expected_snap_count =
+                static_cast<int>(std::min<std::size_t>(SUB_DEPTH, BOOK_DEPTH));
+            check_eq(static_cast<int>(t_snap->bid_count), expected_snap_count,
+                     "Kraken depth=25: tick bid_count == min(25, BOOK_DEPTH)");
+            check_eq(static_cast<int>(t_snap->ask_count), expected_snap_count,
+                     "Kraken depth=25: tick ask_count == min(25, BOOK_DEPTH)");
             check_eq(t_snap->bids[0].price, int64_t{1000} * PRICE_SCALE, "Kraken depth=25: snap bids[0] == 1000");
             check_eq(t_snap->bids[9].price, int64_t{991} * PRICE_SCALE, "Kraken depth=25: snap bids[9] == 991");
             check_eq(t_snap->asks[0].price, int64_t{1001} * PRICE_SCALE, "Kraken depth=25: snap asks[0] == 1001");
@@ -1366,10 +1482,12 @@ void test_kraken_parser() {
             701);
         check(t_del1.has_value(), "Kraken depth=25: deleting top 10 promotes levels 11..20 with valid CRC32");
         if (t_del1) {
-            check_eq(static_cast<int>(t_del1->bid_count), static_cast<int>(BOOK_DEPTH),
-                     "Kraken depth=25: post-del10 bid_count still 10");
-            check_eq(static_cast<int>(t_del1->ask_count), static_cast<int>(BOOK_DEPTH),
-                     "Kraken depth=25: post-del10 ask_count still 10");
+            const int expected_del1_count =
+                static_cast<int>(std::min<std::size_t>(15, BOOK_DEPTH));
+            check_eq(static_cast<int>(t_del1->bid_count), expected_del1_count,
+                     "Kraken depth=25: post-del10 bid_count == min(15, BOOK_DEPTH)");
+            check_eq(static_cast<int>(t_del1->ask_count), expected_del1_count,
+                     "Kraken depth=25: post-del10 ask_count == min(15, BOOK_DEPTH)");
             check_eq(t_del1->bids[0].price, int64_t{990} * PRICE_SCALE, "Kraken depth=25: promoted bids[0] == 990");
             check_eq(t_del1->bids[9].price, int64_t{981} * PRICE_SCALE, "Kraken depth=25: promoted bids[9] == 981");
             check_eq(t_del1->asks[0].price, int64_t{1011} * PRICE_SCALE, "Kraken depth=25: promoted asks[0] == 1011");
@@ -1400,6 +1518,91 @@ void test_kraken_parser() {
             check_eq(t_del2->asks[4].price, int64_t{1025} * PRICE_SCALE, "Kraken depth=25: final asks[4] == 1025");
         }
         check_eq(invalidated_calls, 0, "Kraken depth=25: zero invalidations across all deletions");
+    }
+
+    // 5.9 Depth=100 production mode: heap-backed storage, Top-50 slicing, Top-10 CRC32, deep promotion
+    {
+        check(sizeof(KrakenBookParser) < 4096,
+              "KrakenBookParser stays compact on stack (books_ heap-allocated)");
+
+        int invalidated_calls = 0;
+        constexpr std::size_t SUB_DEPTH = 100;
+        KrakenBookParser parser([&](SymbolID) { ++invalidated_calls; }, SUB_DEPTH);
+
+        std::vector<KrakenLevelStr> bids100;
+        std::vector<KrakenLevelStr> asks100;
+        bids100.reserve(SUB_DEPTH);
+        asks100.reserve(SUB_DEPTH);
+        for (int i = 0; i < static_cast<int>(SUB_DEPTH); ++i) {
+            bids100.push_back({std::to_string(10000 - i) + ".0", "1.0"});
+            asks100.push_back({std::to_string(10001 + i) + ".0", "1.0"});
+        }
+
+        const std::vector<KrakenLevelStr> top10_bids(bids100.begin(), bids100.begin() + 10);
+        const std::vector<KrakenLevelStr> top10_asks(asks100.begin(), asks100.begin() + 10);
+        const uint32_t snap100_crc = compute_kraken_crc_decimal(top10_asks, top10_bids);
+
+        auto t_snap = parser.parse(
+            build_kraken_book_json("snapshot", "BTC/EUR", bids100, asks100, snap100_crc), 800);
+        check(t_snap.has_value(), "Kraken depth=100: 100-level snapshot parses with top-10 CRC32");
+        if (t_snap) {
+            check_eq(static_cast<int>(t_snap->bid_count), static_cast<int>(BOOK_DEPTH),
+                     "Kraken depth=100: emitted bid_count capped at BOOK_DEPTH (50)");
+            check_eq(static_cast<int>(t_snap->ask_count), static_cast<int>(BOOK_DEPTH),
+                     "Kraken depth=100: emitted ask_count capped at BOOK_DEPTH (50)");
+            check_eq(t_snap->bids[0].price, int64_t{10000} * PRICE_SCALE, "Kraken depth=100: snap bids[0] == 10000");
+            check_eq(t_snap->bids[BOOK_DEPTH - 1].price, int64_t{9951} * PRICE_SCALE,
+                     "Kraken depth=100: snap bids[49] == 9951");
+            check_eq(t_snap->asks[0].price, int64_t{10001} * PRICE_SCALE, "Kraken depth=100: snap asks[0] == 10001");
+            check_eq(t_snap->asks[BOOK_DEPTH - 1].price, int64_t{10050} * PRICE_SCALE,
+                     "Kraken depth=100: snap asks[49] == 10050");
+        }
+
+        // Mutating a deep level (index 60, outside Top-10 and Top-50) must NOT change CRC32
+        bids100[60].qty = "7.5";
+        asks100[60].qty = "8.25";
+        auto t_deep = parser.parse(
+            build_kraken_book_json(
+                "update", "BTC/EUR",
+                {{bids100[60].price, "7.5"}},
+                {{asks100[60].price, "8.25"}},
+                snap100_crc),
+            801);
+        check(t_deep.has_value(), "Kraken depth=100: deep update outside top-10 keeps top-10 CRC32 valid");
+
+        // Delete top 30 levels -> levels 30..79 (including modified index 60) promote into emitted Top-50 tick
+        std::vector<KrakenLevelStr> del30_bids;
+        std::vector<KrakenLevelStr> del30_asks;
+        del30_bids.reserve(30);
+        del30_asks.reserve(30);
+        for (std::size_t i = 0; i < 30; ++i) {
+            del30_bids.push_back({bids100[i].price, "0"});
+            del30_asks.push_back({asks100[i].price, "0.0"});
+        }
+        const std::vector<KrakenLevelStr> new_top10_bids(bids100.begin() + 30, bids100.begin() + 40);
+        const std::vector<KrakenLevelStr> new_top10_asks(asks100.begin() + 30, asks100.begin() + 40);
+        const uint32_t post_del30_crc = compute_kraken_crc_decimal(new_top10_asks, new_top10_bids);
+
+        auto t_del = parser.parse(
+            build_kraken_book_json("update", "BTC/EUR", del30_bids, del30_asks, post_del30_crc), 802);
+        check(t_del.has_value(), "Kraken depth=100: deleting top 30 promotes deeper levels with valid CRC32");
+        if (t_del) {
+            check_eq(static_cast<int>(t_del->bid_count), static_cast<int>(BOOK_DEPTH),
+                     "Kraken depth=100: post-del30 bid_count remains BOOK_DEPTH (50)");
+            check_eq(static_cast<int>(t_del->ask_count), static_cast<int>(BOOK_DEPTH),
+                     "Kraken depth=100: post-del30 ask_count remains BOOK_DEPTH (50)");
+            check_eq(t_del->bids[0].price, int64_t{9970} * PRICE_SCALE, "Kraken depth=100: promoted bids[0] == 9970");
+            check_eq(t_del->bids[30].price, int64_t{9940} * PRICE_SCALE, "Kraken depth=100: promoted bids[30] == 9940");
+            check_eq(t_del->bids[30].qty, int64_t{750'000'000}, "Kraken depth=100: promoted bids[30] retains deep qty 7.5");
+            check_eq(t_del->bids[BOOK_DEPTH - 1].price, int64_t{9921} * PRICE_SCALE,
+                     "Kraken depth=100: promoted bids[49] == 9921 (from index 79)");
+            check_eq(t_del->asks[0].price, int64_t{10031} * PRICE_SCALE, "Kraken depth=100: promoted asks[0] == 10031");
+            check_eq(t_del->asks[30].price, int64_t{10061} * PRICE_SCALE, "Kraken depth=100: promoted asks[30] == 10061");
+            check_eq(t_del->asks[30].qty, int64_t{825'000'000}, "Kraken depth=100: promoted asks[30] retains deep qty 8.25");
+            check_eq(t_del->asks[BOOK_DEPTH - 1].price, int64_t{10080} * PRICE_SCALE,
+                     "Kraken depth=100: promoted asks[49] == 10080 (from index 79)");
+        }
+        check_eq(invalidated_calls, 0, "Kraken depth=100: zero invalidations across deep update and deletions");
     }
 }
 
@@ -1640,6 +1843,110 @@ void test_ws_client() {
     }
 }
 
+// ============================================================================
+// 7. Single-Source-of-Truth Symbol Registry & Subscription Builder tests
+// ============================================================================
+void test_symbol_registry() {
+    using namespace adapters::exchanges;
+    using namespace domain;
+    std::cout << "\n--- Symbol Registry & Subscription Builder Tests ---\n";
+
+    check(SYMBOL_COUNT > 0, "SYMBOL_COUNT > 0");
+    check_eq(all_symbols(&SymbolNames::dash).size(), SYMBOL_COUNT, "all_symbols(dash).size() == SYMBOL_COUNT");
+    check_eq(all_symbols(&SymbolNames::slash).size(), SYMBOL_COUNT, "all_symbols(slash).size() == SYMBOL_COUNT");
+
+    const auto okx_all = all_symbols(&SymbolNames::dash);
+    const auto kraken_all = all_symbols(&SymbolNames::slash);
+    const std::string okx_sub = build_okx_subscribe_json("books");
+    const std::string kraken_sub = build_kraken_subscribe_json(100);
+
+    for (std::size_t i = 0; i < SYMBOL_COUNT; ++i) {
+        const auto sym = static_cast<SymbolID>(i);
+        const std::string_view canonical = symbol_to_string(sym);
+        const std::string label = "Symbol[" + std::to_string(i) + "] (" + std::string(canonical) + ")";
+
+        check(!canonical.empty() && canonical != "UNKNOWN",
+              (label + ": canonical name non-empty").c_str());
+        check(adapters::console::to_string(sym) == canonical,
+              (label + ": console::to_string matches domain::symbol_to_string").c_str());
+
+        const std::string_view okx_name = format_symbol(sym, &SymbolNames::dash);
+        check(!okx_name.empty(), (label + ": OKX forward mapping non-empty").c_str());
+        check(parse_symbol(okx_name, &SymbolNames::dash) == sym,
+              (label + ": OKX forward/reverse round-trip").c_str());
+        check(okx_all[i] == okx_name, (label + ": all_symbols(dash) matches format_symbol").c_str());
+        check(okx_sub.find(std::string(R"("instId":")") + std::string(okx_name) + '"') != std::string::npos,
+              (label + ": present in OKX subscribe JSON").c_str());
+
+        const std::string_view kraken_name = format_symbol(sym, &SymbolNames::slash);
+        check(!kraken_name.empty(), (label + ": Kraken forward mapping non-empty").c_str());
+        check(parse_symbol(kraken_name, &SymbolNames::slash) == sym,
+              (label + ": Kraken forward/reverse round-trip").c_str());
+        check(kraken_all[i] == kraken_name, (label + ": all_symbols(slash) matches format_symbol").c_str());
+        check(kraken_sub.find(std::string("\"") + std::string(kraken_name) + '"') != std::string::npos,
+              (label + ": present in Kraken subscribe JSON").c_str());
+    }
+
+    // Out-of-range / unknown symbol checks
+    check(symbol_to_string(SymbolID::Count) == "UNKNOWN", "symbol_to_string(Count) == UNKNOWN");
+    check(adapters::console::to_string(SymbolID::Count) == "UNKNOWN", "console::to_string(Count) == UNKNOWN");
+    check(format_symbol(SymbolID::Count, &SymbolNames::dash).empty(), "format_symbol(Count, dash) empty");
+    check(format_symbol(SymbolID::Count, &SymbolNames::slash).empty(), "format_symbol(Count, slash) empty");
+    check(!parse_symbol("INVALID-PAIR", &SymbolNames::dash).has_value(), "parse_symbol unknown dash returns nullopt");
+    check(!parse_symbol("INVALID/PAIR", &SymbolNames::slash).has_value(), "parse_symbol unknown slash returns nullopt");
+
+    // Verify generated subscription payloads parse as valid JSON with expected structure
+    simdjson::ondemand::parser json_parser;
+    {
+        simdjson::padded_string padded(okx_sub);
+        simdjson::ondemand::document doc;
+        simdjson::ondemand::array args;
+        std::string_view op;
+        bool ok = (json_parser.iterate(padded).get(doc) == simdjson::SUCCESS &&
+                   doc["op"].get_string().get(op) == simdjson::SUCCESS &&
+                   op == "subscribe" &&
+                   doc["args"].get_array().get(args) == simdjson::SUCCESS);
+        std::size_t count = 0;
+        if (ok) {
+            for (auto elem : args) {
+                std::string_view ch;
+                if (elem["channel"].get_string().get(ch) != simdjson::SUCCESS || ch != "books") {
+                    ok = false;
+                    break;
+                }
+                ++count;
+            }
+        }
+        check(ok && count == SYMBOL_COUNT, "OKX subscribe JSON is valid JSON with SYMBOL_COUNT args");
+    }
+    {
+        simdjson::padded_string padded(kraken_sub);
+        simdjson::ondemand::document doc;
+        simdjson::ondemand::object params;
+        simdjson::ondemand::array syms;
+        std::string_view method;
+        uint64_t depth = 0;
+        bool ok = (json_parser.iterate(padded).get(doc) == simdjson::SUCCESS &&
+                   doc["method"].get_string().get(method) == simdjson::SUCCESS &&
+                   method == "subscribe" &&
+                   doc["params"].get_object().get(params) == simdjson::SUCCESS &&
+                   params["symbol"].get_array().get(syms) == simdjson::SUCCESS);
+        std::size_t count = 0;
+        if (ok) {
+            for (auto elem : syms) {
+                std::string_view s;
+                if (elem.get_string().get(s) != simdjson::SUCCESS || s.empty()) {
+                    ok = false;
+                    break;
+                }
+                ++count;
+            }
+        }
+        ok = ok && (params["depth"].get_uint64().get(depth) == simdjson::SUCCESS && depth == 100);
+        check(ok && count == SYMBOL_COUNT, "Kraken subscribe JSON is valid JSON with SYMBOL_COUNT symbols & depth=100");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1649,6 +1956,7 @@ int main() {
     test_okx_parser();
     test_kraken_parser();
     test_ws_client();
+    test_symbol_registry();
 
     std::cout << "\n========================================\n";
     std::cout << "Summary: " << g_passed << " passed, " << g_failed << " failed\n";
