@@ -67,6 +67,14 @@ void check_eq(T actual, T expected, const char* name) {
     }
 }
 
+struct CerrSilencer {
+    std::ostringstream sink;
+    std::streambuf* prev;
+
+    CerrSilencer() : prev(std::cerr.rdbuf(sink.rdbuf())) {}
+    ~CerrSilencer() { std::cerr.rdbuf(prev); }
+};
+
 // ============================================================================
 // 1. domain/order_book.hpp compile-time & runtime layout checks
 // ============================================================================
@@ -528,15 +536,23 @@ void test_okx_parser() {
             check_eq(tick->bids[3].price, int64_t{8'420'712'345'678}, "OKX lifecycle: bids[3].price exact 8 decimals");
             check_eq(tick->bids[3].qty, int64_t{12'345'678}, "OKX lifecycle: bids[3].qty exact 8 decimals");
 
-            // Also verify tick_printer formats uint8_t counts as digits, not raw ASCII bytes
+            // Also verify tick_printer formats uint8_t counts, caps levels, and restores stream state
+            const auto saved_flags = std::cout.flags();
+            const auto saved_prec = std::cout.precision();
+            std::cout.precision(9);
             std::ostringstream captured;
             auto* old_cout = std::cout.rdbuf(captured.rdbuf());
-            adapters::console::print_tick(*tick);
+            adapters::console::print_tick(*tick, 2);
             std::cout.rdbuf(old_cout);
+            const bool stream_restored = (std::cout.flags() == saved_flags && std::cout.precision() == 9);
+            std::cout.precision(saved_prec);
             const std::string printed = captured.str();
             check(printed.find("ASKS (5):") != std::string::npos &&
-                      printed.find("BIDS (5):") != std::string::npos,
-                  "tick_printer formats uint8_t counts as decimal numbers");
+                      printed.find("BIDS (5):") != std::string::npos &&
+                      printed.find("... (3 more levels)") != std::string::npos &&
+                      printed.find("[2]") == std::string::npos,
+                  "tick_printer formats full count while capping displayed levels");
+            check(stream_restored, "tick_printer restores std::cout format flags and precision");
         }
 
         // Incremental add (new best bid & ask) + qty modification
@@ -605,10 +621,13 @@ void test_okx_parser() {
               "OKX seq: normal update after keepalive (500 -> 505) succeeds");
 
         // Sequence gap: prevSeqId=506 != last_seq_id=505 -> invalidates once
-        check(!parser.parse(
-                   build_okx_book_json("update", "ETH-EUR", {{"3100.5", "2.0"}}, {}, 510, 506), 13)
-                   .has_value(),
-              "OKX seq: sequence gap (expected prev=505, got 506) returns nullopt");
+        {
+            CerrSilencer silence;
+            check(!parser.parse(
+                       build_okx_book_json("update", "ETH-EUR", {{"3100.5", "2.0"}}, {}, 510, 506), 13)
+                       .has_value(),
+                  "OKX seq: sequence gap (expected prev=505, got 506) returns nullopt");
+        }
         check_eq(invalidated_calls, 1, "OKX seq: sequence gap fires on_invalidated once");
         check(last_inv_sym == SymbolID::ETHEUR, "OKX seq: invalidated symbol == ETHEUR");
 
@@ -629,10 +648,13 @@ void test_okx_parser() {
               "OKX seq: update succeeds after snapshot recovery");
 
         // Non-advancing seqId (seqId < prevSeqId) invalidates
-        check(!parser.parse(
-                   build_okx_book_json("update", "ETH-EUR", {{"3100.5", "2.0"}}, {}, 599, 601), 17)
-                   .has_value(),
-              "OKX seq: regressive seqId (599 < prev=601) returns nullopt");
+        {
+            CerrSilencer silence;
+            check(!parser.parse(
+                       build_okx_book_json("update", "ETH-EUR", {{"3100.5", "2.0"}}, {}, 599, 601), 17)
+                       .has_value(),
+                  "OKX seq: regressive seqId (599 < prev=601) returns nullopt");
+        }
         check_eq(invalidated_calls, 2, "OKX seq: regressive seqId fires on_invalidated");
     }
 
@@ -793,6 +815,7 @@ void test_okx_parser() {
             std::cerr.flush();
             const pid_t pid = ::fork();
             if (pid == 0) {
+                CerrSilencer silence;
                 auto res = parser.parse(input, ts);
                 ::_exit(res.has_value() ? 2 : 0);
             }
@@ -838,7 +861,12 @@ void test_okx_parser() {
         auto check_rejects_and_invalidates = [&](std::string_view frame, const char* name) {
             int inv = 0;
             OkxBookParser p([&](SymbolID) { ++inv; });
-            check(!p.parse(frame, 900).has_value(), name);
+            std::optional<OrderBookTick> res;
+            {
+                CerrSilencer silence;
+                res = p.parse(frame, 900);
+            }
+            check(!res.has_value(), name);
             check_eq(inv, 1, (std::string(name) + " (fires on_invalidated)").c_str());
         };
 
@@ -903,6 +931,41 @@ void test_okx_parser() {
         check_rejects_and_invalidates(
             R"({"arg":{"channel":"books","instId":"BTC-EUR"},"action":"snapshot","data":[{"asks":[["101.0","1.0","0","1"]],"bids":[["99.0","1.0","0","1"]],"ts":"1","checksum":0}]})",
             "OKX rejects snapshot missing seqId");
+
+        // 4.6 Scientific notation support & strict leading whitespace/sign rejection
+        {
+            int inv = 0;
+            OkxBookParser sci_parser([&](SymbolID) { ++inv; });
+
+            auto t_sci = sci_parser.parse(
+                build_okx_book_json(
+                    "snapshot", "SOL-EUR",
+                    {{"1e-6", "1.5e2"}},
+                    {{"2.5E-6", "1e-6"}},
+                    10, -1, "1733952002000"),
+                950);
+            check(t_sci.has_value(), "OKX sci: snapshot with scientific notation parses");
+            if (t_sci) {
+                check_eq(t_sci->bids[0].price, int64_t{100}, "OKX sci: bid price 1e-6 == 100");
+                check_eq(t_sci->bids[0].qty, int64_t{15'000'000'000}, "OKX sci: bid qty 1.5e2 == 150e8");
+                check_eq(t_sci->asks[0].price, int64_t{250}, "OKX sci: ask price 2.5E-6 == 250");
+                check_eq(t_sci->asks[0].qty, int64_t{100}, "OKX sci: ask qty 1e-6 == 100");
+            }
+            check_eq(inv, 0, "OKX sci: zero invalidations on valid scientific notation");
+
+            check_rejects_and_invalidates(
+                build_okx_book_json("snapshot", "SOL-EUR", {{" 1e-6", "1.0"}}, {{"2e-6", "1.0"}}, 1, -1),
+                "OKX sci: rejects leading whitespace on price");
+            check_rejects_and_invalidates(
+                build_okx_book_json("snapshot", "SOL-EUR", {{"+1e-6", "1.0"}}, {{"2e-6", "1.0"}}, 1, -1),
+                "OKX sci: rejects leading '+' sign on price");
+            check_rejects_and_invalidates(
+                build_okx_book_json("snapshot", "SOL-EUR", {{"1e-6", "-0e0"}}, {{"2e-6", "1.0"}}, 1, -1),
+                "OKX sci: rejects leading '-' sign on zero scientific qty");
+            check_rejects_and_invalidates(
+                build_okx_book_json("snapshot", "SOL-EUR", {{"1e-6", "1e20"}}, {{"2e-6", "1.0"}}, 1, -1),
+                "OKX sci: rejects overflowing scientific qty 1e20");
+        }
     }
 }
 
@@ -1253,7 +1316,11 @@ void test_kraken_parser() {
         const std::string overflow_upd = build_kraken_book_json(
             "update", "ETH/EUR", {{"100.0", "1e20"}}, {}, silent_del_crc);
 
-        auto res = parser.parse(overflow_upd, 401);
+        std::optional<OrderBookTick> res;
+        {
+            CerrSilencer silence;
+            res = parser.parse(overflow_upd, 401);
+        }
         check(!res.has_value(), "Kraken overflow: qty 1e20 returns nullopt");
         check_eq(invalidated_calls, 1, "Kraken overflow: on_invalidated invoked once");
         check(invalidated_sym == SymbolID::ETHEUR, "Kraken overflow: on_invalidated symbol == ETHEUR");
@@ -1286,16 +1353,22 @@ void test_kraken_parser() {
               "Kraken checksum: valid snapshot checksum emits tick");
         check_eq(invalidated_calls, 0, "Kraken checksum: valid snapshot zero invalidations");
 
-        // Mismatched checksum on update
+        // Mismatched checksum on update (also verify diagnostic message is emitted to stderr)
         const std::vector<KrakenLevelStr> upd_bids = {{"50000.5", "2.0"}, {"50000.0", "1.0"}};
         const uint32_t good_upd_crc = compute_kraken_crc_decimal(asks, upd_bids);
         const uint32_t bad_upd_crc = good_upd_crc ^ 0x1U;
 
-        check(!parser.parse(
-                   build_kraken_book_json("update", "BTC/USDC", {{"50000.5", "2.0"}}, {}, bad_upd_crc),
-                   501)
-                   .has_value(),
-              "Kraken checksum: mismatched checksum returns nullopt");
+        {
+            CerrSilencer capture;
+            check(!parser.parse(
+                       build_kraken_book_json("update", "BTC/USDC", {{"50000.5", "2.0"}}, {}, bad_upd_crc),
+                       501)
+                       .has_value(),
+                  "Kraken checksum: mismatched checksum returns nullopt");
+            check(capture.sink.str().find("[kraken parser]") != std::string::npos &&
+                      capture.sink.str().find("checksum mismatch") != std::string::npos,
+                  "Kraken checksum: mismatched checksum logs diagnostic to stderr");
+        }
         check_eq(invalidated_calls, 1, "Kraken checksum: mismatched checksum fires on_invalidated");
         check(last_inv_sym == SymbolID::BTCUSDC, "Kraken checksum: invalidated symbol == BTCUSDC");
 
@@ -1318,11 +1391,14 @@ void test_kraken_parser() {
               "Kraken checksum: update succeeds again after fresh snapshot");
 
         // Checksum exceeding uint32_t::max() invalidates
-        check(!parser.parse(
-                   build_kraken_book_json("snapshot", "BTC/USDC", bids, asks, uint64_t{4294967296ULL}),
-                   505)
-                   .has_value(),
-              "Kraken checksum: uint32 overflow checksum rejected");
+        {
+            CerrSilencer silence;
+            check(!parser.parse(
+                       build_kraken_book_json("snapshot", "BTC/USDC", bids, asks, uint64_t{4294967296ULL}),
+                       505)
+                       .has_value(),
+                  "Kraken checksum: uint32 overflow checksum rejected");
+        }
         check_eq(invalidated_calls, 2, "Kraken checksum: uint32 overflow fires on_invalidated");
     }
 
@@ -1347,6 +1423,7 @@ void test_kraken_parser() {
             const std::string bad_bids =
                 R"({"channel":"book","type":"update","data":[{"symbol":"ETH/EUR","bids":"oops","asks":[],"checksum":)" +
                 std::to_string(base_crc) + R"(,"timestamp":"2026-12-12T08:49:12.123Z"}]})";
+            CerrSilencer silence;
             check(!p.parse(bad_bids, 601).has_value(), "Kraken dirty: \"bids\": \"oops\" returns nullopt");
             check_eq(inv, 1, "Kraken dirty: \"bids\": \"oops\" invalidates book");
         }
@@ -1358,6 +1435,7 @@ void test_kraken_parser() {
             const std::string nested_price =
                 R"({"channel":"book","type":"update","data":[{"symbol":"ETH/EUR","bids":[{"price":{},"qty":1.0}],"asks":[],"checksum":)" +
                 std::to_string(base_crc) + R"(,"timestamp":"2026-12-12T08:49:12.123Z"}]})";
+            CerrSilencer silence;
             check(!p.parse(nested_price, 602).has_value(),
                   "Kraken dirty: nested object \"price\": {} returns nullopt");
             check_eq(inv, 1, "Kraken dirty: nested object \"price\": {} invalidates book");
@@ -1370,6 +1448,7 @@ void test_kraken_parser() {
             const std::string trailing_junk_price =
                 R"({"channel":"book","type":"update","data":[{"symbol":"ETH/EUR","bids":[{"price":3100.1junk,"qty":1.0}],"asks":[],"checksum":)" +
                 std::to_string(base_crc) + R"(,"timestamp":"2026-12-12T08:49:12.123Z"}]})";
+            CerrSilencer silence;
             check(!p.parse(trailing_junk_price, 603).has_value(),
                   "Kraken dirty: trailing garbage '3100.1junk' returns nullopt");
             check_eq(inv, 1, "Kraken dirty: trailing garbage '3100.1junk' invalidates book");
@@ -1381,6 +1460,7 @@ void test_kraken_parser() {
             auto p = make_loaded_parser(inv);
             const std::string bad_ts_dot = build_kraken_book_json(
                 "update", "ETH/EUR", {}, {}, base_crc, "2026-12-12T08:49:12.Z");
+            CerrSilencer silence;
             check(!p.parse(bad_ts_dot, 604).has_value(),
                   "Kraken dirty: invalid RFC3339 '2026-12-12T08:49:12.Z' returns nullopt");
             check_eq(inv, 1, "Kraken dirty: invalid RFC3339 '.Z' invalidates book");
@@ -1392,6 +1472,7 @@ void test_kraken_parser() {
             auto p = make_loaded_parser(inv);
             const std::string bad_ts_tail = build_kraken_book_json(
                 "update", "ETH/EUR", {}, {}, base_crc, "2026-12-12T08:49:12.123Zextra");
+            CerrSilencer silence;
             check(!p.parse(bad_ts_tail, 605).has_value(),
                   "Kraken dirty: trailing chars after 'Z' returns nullopt");
             check_eq(inv, 1, "Kraken dirty: trailing chars after 'Z' invalidates book");
@@ -1403,6 +1484,7 @@ void test_kraken_parser() {
             auto p = make_loaded_parser(inv);
             const std::string bad_ts_tail2 = build_kraken_book_json(
                 "update", "ETH/EUR", {}, {}, base_crc, "2026-12-12T08:49:12Z+00:00");
+            CerrSilencer silence;
             check(!p.parse(bad_ts_tail2, 606).has_value(),
                   "Kraken dirty: trailing chars after 'Z' (no frac) returns nullopt");
             check_eq(inv, 1, "Kraken dirty: trailing chars after 'Z' (no frac) invalidates book");
@@ -1945,6 +2027,27 @@ void test_symbol_registry() {
         ok = ok && (params["depth"].get_uint64().get(depth) == simdjson::SUCCESS && depth == 100);
         check(ok && count == SYMBOL_COUNT, "Kraken subscribe JSON is valid JSON with SYMBOL_COUNT symbols & depth=100");
     }
+
+    // Single-symbol subscribe / unsubscribe JSON builders
+    check(build_okx_unsubscribe_json(SymbolID::BTCEUR) ==
+              R"({"op":"unsubscribe","args":[{"channel":"books","instId":"BTC-EUR"}]})",
+          "build_okx_unsubscribe_json(BTCEUR) exact JSON");
+    check(build_okx_subscribe_json(SymbolID::BTCEUR) ==
+              R"({"op":"subscribe","args":[{"channel":"books","instId":"BTC-EUR"}]})",
+          "build_okx_subscribe_json(BTCEUR) exact JSON");
+    check(build_kraken_unsubscribe_json(SymbolID::BTCEUR, 100) ==
+              R"({"method":"unsubscribe","params":{"channel":"book","symbol":["BTC/EUR"],"depth":100}})",
+          "build_kraken_unsubscribe_json(BTCEUR, 100) exact JSON");
+    check(build_kraken_subscribe_json(SymbolID::BTCEUR, 100) ==
+              R"({"method":"subscribe","params":{"channel":"book","symbol":["BTC/EUR"],"depth":100,"snapshot":true}})",
+          "build_kraken_subscribe_json(BTCEUR, 100) exact JSON");
+
+    // Out-of-range SymbolID returns empty string
+    check(build_okx_unsubscribe_json(SymbolID::Count).empty() &&
+              build_okx_subscribe_json(SymbolID::Count).empty() &&
+              build_kraken_unsubscribe_json(SymbolID::Count, 100).empty() &&
+              build_kraken_subscribe_json(SymbolID::Count, 100).empty(),
+          "Single-symbol builders return empty string for SymbolID::Count");
 }
 
 } // namespace

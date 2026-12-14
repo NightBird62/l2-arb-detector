@@ -31,6 +31,36 @@ namespace {
         bool has_resynced{false};
     };
 
+    [[nodiscard]] std::shared_ptr<adapters::network::WsClient> try_schedule_resync(
+        domain::ExchangeID exchange,
+        domain::SymbolID sym,
+        const std::weak_ptr<adapters::network::WsClient>& client_weak,
+        std::array<ResyncCooldown, SYMBOL_COUNT>& resync_state,
+        std::chrono::seconds cooldown_window,
+        const char* reconnect_reason) {
+        auto client = client_weak.lock();
+        const auto idx = static_cast<std::size_t>(sym);
+        if (!client || idx >= resync_state.size()) return nullptr;
+
+        const std::string_view ex_name = adapters::console::to_string(exchange);
+        const std::string_view sym_name = adapters::console::to_string(sym);
+        const auto now = std::chrono::steady_clock::now();
+        auto& cooldown = resync_state[idx];
+        if (cooldown.has_resynced && (now - cooldown.last_resync) < cooldown_window) {
+            std::cerr << "[main] " << ex_name << " book invalidated repeatedly for " << sym_name
+                      << " within " << cooldown_window.count()
+                      << "s cooldown, forcing reconnect...\n";
+            resync_state.fill({});
+            client->reconnect(reconnect_reason);
+            return nullptr;
+        }
+
+        cooldown = {now, true};
+        std::cerr << "[main] " << ex_name << " book invalidated for " << sym_name
+                  << ", requesting fresh snapshot...\n";
+        return client;
+    }
+
     // Placeholder consumer until the arbitrage engine is plugged in
     class ConsoleMarketDataConsumer {
     public:
@@ -72,33 +102,12 @@ int main() {
         adapters::exchanges::OkxBookParser okx_parser(
             [&consumer, &okx_resync_state, &okx_client_weak](domain::SymbolID sym) {
                 consumer.invalidate_symbol(domain::ExchangeID::OKX, sym);
-
-                auto okx_client = okx_client_weak.lock();
-                const std::string_view pair =
-                    adapters::exchanges::format_symbol(sym, &adapters::exchanges::SymbolNames::dash);
-                if (!okx_client || pair.empty()) return;
-
-                const auto now = std::chrono::steady_clock::now();
-                auto& cooldown = okx_resync_state[static_cast<std::size_t>(sym)];
-                if (cooldown.has_resynced && (now - cooldown.last_resync) < OKX_RESYNC_COOLDOWN) {
-                    std::cerr << "[main] OKX book invalidated repeatedly for " << pair
-                              << " within " << OKX_RESYNC_COOLDOWN.count()
-                              << "s cooldown, forcing reconnect...\n";
-                    okx_resync_state.fill({});
-                    okx_client->reconnect("repeated OKX book invalidation");
-                    return;
+                if (auto client = try_schedule_resync(
+                        domain::ExchangeID::OKX, sym, okx_client_weak, okx_resync_state,
+                        OKX_RESYNC_COOLDOWN, "repeated OKX book invalidation")) {
+                    client->send_text(adapters::exchanges::build_okx_unsubscribe_json(sym));
+                    client->send_text(adapters::exchanges::build_okx_subscribe_json(sym));
                 }
-
-                cooldown = {now, true};
-                std::cerr << "[main] OKX book invalidated for " << pair
-                          << ", requesting fresh snapshot...\n";
-
-                okx_client->send_text(
-                    std::string(R"({"op":"unsubscribe","args":[{"channel":"books","instId":")") +
-                    std::string(pair) + R"("}]})");
-                okx_client->send_text(
-                    std::string(R"({"op":"subscribe","args":[{"channel":"books","instId":")") +
-                    std::string(pair) + R"("}]})");
             });
 
         constexpr std::size_t KRAKEN_BOOK_DEPTH = 100;
@@ -111,34 +120,14 @@ int main() {
         adapters::exchanges::KrakenBookParser kraken_parser(
             [&consumer, &kraken_resync_state, &kraken_client_weak](domain::SymbolID sym) {
                 consumer.invalidate_symbol(domain::ExchangeID::Kraken, sym);
-
-                auto kraken_client = kraken_client_weak.lock();
-                const std::string_view pair =
-                    adapters::exchanges::format_symbol(sym, &adapters::exchanges::SymbolNames::slash);
-                if (!kraken_client || pair.empty()) return;
-
-                const auto now = std::chrono::steady_clock::now();
-                auto& cooldown = kraken_resync_state[static_cast<std::size_t>(sym)];
-                if (cooldown.has_resynced && (now - cooldown.last_resync) < KRAKEN_RESYNC_COOLDOWN) {
-                    std::cerr << "[main] Kraken book invalidated repeatedly for " << pair
-                              << " within " << KRAKEN_RESYNC_COOLDOWN.count()
-                              << "s cooldown, forcing reconnect...\n";
-                    kraken_resync_state.fill({});
-                    kraken_client->reconnect("repeated Kraken book invalidation");
-                    return;
+                if (auto client = try_schedule_resync(
+                        domain::ExchangeID::Kraken, sym, kraken_client_weak, kraken_resync_state,
+                        KRAKEN_RESYNC_COOLDOWN, "repeated Kraken book invalidation")) {
+                    client->send_text(
+                        adapters::exchanges::build_kraken_unsubscribe_json(sym, KRAKEN_BOOK_DEPTH));
+                    client->send_text(
+                        adapters::exchanges::build_kraken_subscribe_json(sym, KRAKEN_BOOK_DEPTH));
                 }
-
-                cooldown = {now, true};
-                std::cerr << "[main] Kraken book invalidated for " << pair
-                          << ", requesting fresh snapshot...\n";
-
-                const std::string depth_str = std::to_string(KRAKEN_BOOK_DEPTH);
-                kraken_client->send_text(
-                    std::string(R"({"method":"unsubscribe","params":{"channel":"book","symbol":[")") +
-                    std::string(pair) + R"("],"depth":)" + depth_str + "}}");
-                kraken_client->send_text(
-                    std::string(R"({"method":"subscribe","params":{"channel":"book","symbol":[")") +
-                    std::string(pair) + R"("],"depth":)" + depth_str + R"(,"snapshot":true}})");
             },
             KRAKEN_BOOK_DEPTH);
 

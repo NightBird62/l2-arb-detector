@@ -111,23 +111,85 @@ namespace adapters::exchanges {
                 return invalidate(book, *symbol);
             }
 
+            if (is_snapshot) book.clear();
+
+            bool has_seq_id = false;
             int64_t seq_id = 0;
-            if (const auto seq_err = book_obj["seqId"].get_int64().get(seq_id); seq_err != simdjson::SUCCESS) {
+            bool has_prev_seq_id = false;
+            int64_t prev_seq_id = -1;
+            bool seen_asks = false;
+            bool seen_bids = false;
+            bool applied_any_level = false;
+            int64_t exchange_ts_ms = 0;
+
+            for (auto field : book_obj) {
+                std::string_view key;
+                if (const auto key_err = field.unescaped_key().get(key); key_err != simdjson::SUCCESS) {
+                    std::cerr << "[okx parser] " << inst_id << " (" << action
+                              << "): parse/format error in data[0] (" << key_err << ")\n";
+                    return invalidate(book, *symbol);
+                }
+
+                if (key == "asks" || key == "bids") {
+                    const bool is_ask = (key == "asks");
+                    (is_ask ? seen_asks : seen_bids) = true;
+                    simdjson::ondemand::array arr;
+                    if (const auto err = field.value().get_array().get(arr); err != simdjson::SUCCESS) {
+                        std::cerr << "[okx parser] " << inst_id << " (" << action
+                                  << "): parse/format error at " << key << " (" << err << ")\n";
+                        return invalidate(book, *symbol);
+                    }
+                    bool side_applied = false;
+                    if (!apply_levels(arr, book, is_ask ? domain::OrderType::Ask : domain::OrderType::Bid,
+                                      is_snapshot, side_applied)) {
+                        std::cerr << "[okx parser] " << inst_id << " (" << action
+                                  << "): parse/format error in " << key << " levels\n";
+                        return invalidate(book, *symbol);
+                    }
+                    applied_any_level = applied_any_level || side_applied;
+                } else if (key == "seqId") {
+                    if (const auto err = field.value().get_int64().get(seq_id); err != simdjson::SUCCESS) {
+                        std::cerr << "[okx parser] " << inst_id << " (" << action
+                                  << "): parse/format error at seqId (" << err << ")\n";
+                        return invalidate(book, *symbol);
+                    }
+                    has_seq_id = true;
+                } else if (key == "prevSeqId") {
+                    if (const auto err = field.value().get_int64().get(prev_seq_id); err != simdjson::SUCCESS) {
+                        std::cerr << "[okx parser] " << inst_id << " (" << action
+                                  << "): parse/format error at prevSeqId (" << err << ")\n";
+                        return invalidate(book, *symbol);
+                    }
+                    has_prev_seq_id = true;
+                } else if (key == "ts") {
+                    std::string_view ts_str;
+                    if (field.value().get_string().get(ts_str) == simdjson::SUCCESS) {
+                        int64_t ts_val = 0;
+                        const auto [ptr, ec] =
+                            std::from_chars(ts_str.data(), ts_str.data() + ts_str.size(), ts_val);
+                        if (ec == std::errc{} && ptr == ts_str.data() + ts_str.size() && ts_val >= 0) {
+                            exchange_ts_ms = ts_val;
+                        }
+                    }
+                } else if (key == "checksum") {
+                    // Deprecated by OKX (fixed to 0); continuity is validated via seqId/prevSeqId.
+                }
+            }
+
+            if (!has_seq_id) {
                 std::cerr << "[okx parser] " << inst_id << " (" << action
-                          << "): parse/format error at seqId (" << seq_err << ")\n";
+                          << "): parse/format error at seqId (missing)\n";
                 return invalidate(book, *symbol);
             }
 
-            int64_t prev_seq_id = -1;
-            const auto prev_err = book_obj["prevSeqId"].get_int64().get(prev_seq_id);
             if (!is_snapshot) {
-                if (prev_err != simdjson::SUCCESS) {
+                if (!has_prev_seq_id) {
                     std::cerr << "[okx parser] " << inst_id << " (" << action
-                              << "): parse/format error at prevSeqId (" << prev_err << ")\n";
+                              << "): parse/format error at prevSeqId (missing)\n";
                     return invalidate(book, *symbol);
                 }
                 // OKX no-op keepalive: prevSeqId == seqId == last_seq_id
-                if (prev_seq_id == seq_id && seq_id == book.last_seq_id) {
+                if (!applied_any_level && prev_seq_id == seq_id && seq_id == book.last_seq_id) {
                     return std::nullopt;
                 }
                 if (prev_seq_id != book.last_seq_id || seq_id <= prev_seq_id) {
@@ -136,38 +198,10 @@ namespace adapters::exchanges {
                               << ", seq=" << seq_id << ", last=" << book.last_seq_id << ")\n";
                     return invalidate(book, *symbol);
                 }
-            } else {
-                if (prev_err != simdjson::SUCCESS && prev_err != simdjson::NO_SUCH_FIELD) {
-                    std::cerr << "[okx parser] " << inst_id << " (" << action
-                              << "): parse/format error at prevSeqId (" << prev_err << ")\n";
-                    return invalidate(book, *symbol);
-                }
-                book.clear();
-            }
-
-            auto apply_side = [&](const char* key, domain::OrderType side) {
-                simdjson::ondemand::array arr;
-                const auto err = book_obj[key].get_array().get(arr);
-                if (err == simdjson::NO_SUCH_FIELD) {
-                    if (!is_snapshot) return true;
-                    std::cerr << "[okx parser] " << inst_id << " (" << action
-                              << "): parse/format error at " << key << " (missing)\n";
-                    return false;
-                }
-                if (err != simdjson::SUCCESS) {
-                    std::cerr << "[okx parser] " << inst_id << " (" << action
-                              << "): parse/format error at " << key << " (" << err << ")\n";
-                    return false;
-                }
-                if (!apply_levels(arr, book, side, is_snapshot)) {
-                    std::cerr << "[okx parser] " << inst_id << " (" << action
-                              << "): parse/format error in " << key << " levels\n";
-                    return false;
-                }
-                return true;
-            };
-            if (!apply_side("asks", domain::OrderType::Ask) ||
-                !apply_side("bids", domain::OrderType::Bid)) {
+            } else if (!seen_asks || !seen_bids) {
+                std::cerr << "[okx parser] " << inst_id << " (" << action
+                          << "): parse/format error at " << (!seen_asks ? "asks" : "bids")
+                          << " (missing)\n";
                 return invalidate(book, *symbol);
             }
 
@@ -182,17 +216,6 @@ namespace adapters::exchanges {
                 }
                 std::cerr << ")\n";
                 return invalidate(book, *symbol);
-            }
-
-            int64_t exchange_ts_ms = 0;
-            std::string_view ts_str;
-            if (book_obj["ts"].get_string().get(ts_str) == simdjson::SUCCESS) {
-                int64_t ts_val = 0;
-                const auto [ptr, ec] =
-                    std::from_chars(ts_str.data(), ts_str.data() + ts_str.size(), ts_val);
-                if (ec == std::errc{} && ptr == ts_str.data() + ts_str.size() && ts_val >= 0) {
-                    exchange_ts_ms = ts_val;
-                }
             }
 
             book.last_seq_id = seq_id;
@@ -302,11 +325,18 @@ namespace adapters::exchanges {
             simdjson::ondemand::array& arr,
             SymbolBook& book,
             domain::OrderType side,
-            bool is_snapshot) {
+            bool is_snapshot,
+            bool& applied_any) {
             bool has_prev_price = false;
             int64_t prev_price = 0;
+            applied_any = false;
+
+            auto is_valid_unsigned_num = [](std::string_view sv) noexcept {
+                return !sv.empty() && ((sv[0] >= '0' && sv[0] <= '9') || sv[0] == '.');
+            };
 
             for (auto level_val : arr) {
+                applied_any = true;
                 simdjson::ondemand::array level_arr;
                 if (level_val.get_array().get(level_arr) != simdjson::SUCCESS) return false;
 
@@ -323,10 +353,12 @@ namespace adapters::exchanges {
                     }
                     ++idx;
                 }
-                if (idx < 2) return false;
+                if (idx < 2 || !is_valid_unsigned_num(price_str) || !is_valid_unsigned_num(qty_str)) {
+                    return false;
+                }
 
-                const auto price = parse_scaled_price(price_str, side);
-                const auto qty   = parse_scaled_qty_allow_zero(qty_str);
+                const auto price = parse_numeric_price(price_str, side);
+                const auto qty   = parse_numeric_qty(qty_str);
                 if (!price || *price <= 0 || !qty || *qty < 0) return false;
 
                 if (is_snapshot && *qty > 0) {

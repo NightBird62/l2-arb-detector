@@ -106,7 +106,17 @@ namespace adapters::exchanges {
                 simdjson::ondemand::array arr;
                 const auto err = book_obj[key].get_array().get(arr);
                 if (err == simdjson::NO_SUCH_FIELD) return true;
-                return err == simdjson::SUCCESS && apply_levels(arr, book, side);
+                if (err != simdjson::SUCCESS) {
+                    std::cerr << "[kraken parser] " << sym_str << " (" << msg_type
+                              << "): parse/format error at " << key << " (" << err << ")\n";
+                    return false;
+                }
+                if (!apply_levels(arr, book, side)) {
+                    std::cerr << "[kraken parser] " << sym_str << " (" << msg_type
+                              << "): parse/format error in " << key << " levels\n";
+                    return false;
+                }
+                return true;
             };
             if (!apply_side("bids", domain::OrderType::Bid) ||
                 !apply_side("asks", domain::OrderType::Ask)) {
@@ -119,14 +129,31 @@ namespace adapters::exchanges {
 
             if (book.bid_count == 0 || book.ask_count == 0 ||
                 book.bids[0].level.price >= book.asks[0].level.price) {
+                std::cerr << "[kraken parser] " << sym_str << " (" << msg_type
+                          << "): crossed/locked or empty book (bids="
+                          << static_cast<unsigned>(book.bid_count)
+                          << ", asks=" << static_cast<unsigned>(book.ask_count);
+                if (book.bid_count > 0 && book.ask_count > 0) {
+                    std::cerr << ", best_bid=" << book.bids[0].level.price
+                              << ", best_ask=" << book.asks[0].level.price;
+                }
+                std::cerr << ")\n";
                 return invalidate(book, *symbol);
             }
 
             // Verify Kraken WS v2 IEEE CRC32 checksum over top 10 asks then top 10 bids
             uint64_t expected_crc = 0;
-            if (book_obj["checksum"].get_uint64().get(expected_crc) != simdjson::SUCCESS ||
-                expected_crc > std::numeric_limits<uint32_t>::max() ||
-                book.compute_checksum() != static_cast<uint32_t>(expected_crc)) {
+            const auto crc_err = book_obj["checksum"].get_uint64().get(expected_crc);
+            if (crc_err != simdjson::SUCCESS || expected_crc > std::numeric_limits<uint32_t>::max()) {
+                std::cerr << "[kraken parser] " << sym_str << " (" << msg_type
+                          << "): invalid/missing checksum (" << crc_err << ")\n";
+                return invalidate(book, *symbol);
+            }
+            const uint32_t computed_crc = book.compute_checksum();
+            if (computed_crc != static_cast<uint32_t>(expected_crc)) {
+                std::cerr << "[kraken parser] " << sym_str << " (" << msg_type
+                          << "): checksum mismatch (expected=" << expected_crc
+                          << ", computed=" << computed_crc << ")\n";
                 return invalidate(book, *symbol);
             }
 
@@ -135,9 +162,15 @@ namespace adapters::exchanges {
             const auto ts_err = book_obj["timestamp"].get_string().get(ts_str);
             if (ts_err == simdjson::SUCCESS) {
                 const auto parsed_ts = parse_iso8601_ms(ts_str);
-                if (!parsed_ts) return invalidate(book, *symbol);
+                if (!parsed_ts) {
+                    std::cerr << "[kraken parser] " << sym_str << " (" << msg_type
+                              << "): invalid RFC3339 timestamp (" << ts_str << ")\n";
+                    return invalidate(book, *symbol);
+                }
                 exchange_ts_ms = *parsed_ts;
             } else if (ts_err != simdjson::NO_SUCH_FIELD) {
+                std::cerr << "[kraken parser] " << sym_str << " (" << msg_type
+                          << "): parse/format error at timestamp (" << ts_err << ")\n";
                 return invalidate(book, *symbol);
             }
 
@@ -195,15 +228,18 @@ namespace adapters::exchanges {
                 auto& levels = is_bid ? bids : asks;
                 uint8_t& count = is_bid ? bid_count : ask_count;
 
-                uint8_t idx = 0;
-                while (idx < count && (is_bid ? levels[idx].level.price > price
-                                              : levels[idx].level.price < price)) {
-                    ++idx;
-                }
+                auto begin = levels.begin();
+                auto end = begin + count;
+                auto it = is_bid
+                    ? std::lower_bound(begin, end, price,
+                                       [](const BookEntry& e, int64_t p) { return e.level.price > p; })
+                    : std::lower_bound(begin, end, price,
+                                       [](const BookEntry& e, int64_t p) { return e.level.price < p; });
+                const auto idx = static_cast<std::size_t>(it - begin);
 
                 if (idx < count && levels[idx].level.price == price) {
                     if (qty == 0) {
-                        for (uint8_t i = idx; i + 1 < count; ++i) levels[i] = levels[i + 1];
+                        for (std::size_t i = idx; i + 1 < count; ++i) levels[i] = levels[i + 1];
                         --count;
                     } else {
                         levels[idx].level.qty = qty;
@@ -215,11 +251,11 @@ namespace adapters::exchanges {
 
                 if (qty == 0 || idx >= MAX_TRACKED_LEVELS) return;
 
-                const uint8_t new_count = static_cast<uint8_t>(
-                    std::min<std::size_t>(count + 1, MAX_TRACKED_LEVELS));
-                for (uint8_t i = new_count - 1; i > idx; --i) levels[i] = levels[i - 1];
+                const std::size_t new_count =
+                    std::min<std::size_t>(static_cast<std::size_t>(count) + 1, MAX_TRACKED_LEVELS);
+                for (std::size_t i = new_count - 1; i > idx; --i) levels[i] = levels[i - 1];
                 levels[idx] = {domain::PriceLevel{price, qty}, price_tok, qty_tok};
-                count = new_count;
+                count = static_cast<uint8_t>(new_count);
             }
 
             [[nodiscard]] constexpr uint32_t compute_checksum() const noexcept {

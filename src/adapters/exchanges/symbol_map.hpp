@@ -60,6 +60,43 @@ namespace adapters::exchanges {
         return out;
     }
 
+    namespace detail {
+
+        [[nodiscard]] inline std::string build_okx_symbol_op_json(
+            std::string_view op, domain::SymbolID sym, std::string_view channel) {
+            const std::string_view inst_id = format_symbol(sym, &SymbolNames::dash);
+            if (inst_id.empty()) return {};
+            std::string out;
+            out.reserve(48 + op.size() + channel.size() + inst_id.size());
+            out += R"({"op":")";
+            out += op;
+            out += R"(","args":[{"channel":")";
+            out += channel;
+            out += R"(","instId":")";
+            out += inst_id;
+            out += R"("}]})";
+            return out;
+        }
+
+        [[nodiscard]] inline std::string build_kraken_symbol_op_json(
+            std::string_view method, domain::SymbolID sym, std::size_t depth, bool include_snapshot) {
+            const std::string_view pair = format_symbol(sym, &SymbolNames::slash);
+            if (pair.empty()) return {};
+            std::string out;
+            out.reserve(96 + method.size() + pair.size());
+            out += R"({"method":")";
+            out += method;
+            out += R"(","params":{"channel":"book","symbol":[")";
+            out += pair;
+            out += R"("],"depth":)";
+            out += std::to_string(depth);
+            if (include_snapshot) out += R"(,"snapshot":true)";
+            out += "}}";
+            return out;
+        }
+
+    } // namespace detail
+
     [[nodiscard]] inline std::string build_okx_subscribe_json(std::string_view channel = "books") {
         std::string out = R"({"op":"subscribe","args":[)";
         bool first = true;
@@ -77,6 +114,16 @@ namespace adapters::exchanges {
         return out;
     }
 
+    [[nodiscard]] inline std::string build_okx_subscribe_json(
+        domain::SymbolID sym, std::string_view channel = "books") {
+        return detail::build_okx_symbol_op_json("subscribe", sym, channel);
+    }
+
+    [[nodiscard]] inline std::string build_okx_unsubscribe_json(
+        domain::SymbolID sym, std::string_view channel = "books") {
+        return detail::build_okx_symbol_op_json("unsubscribe", sym, channel);
+    }
+
     [[nodiscard]] inline std::string build_kraken_subscribe_json(std::size_t depth) {
         std::string out = R"({"method":"subscribe","params":{"channel":"book","symbol":[)";
         bool first = true;
@@ -92,6 +139,16 @@ namespace adapters::exchanges {
         out += std::to_string(depth);
         out += R"(,"snapshot":true}})";
         return out;
+    }
+
+    [[nodiscard]] inline std::string build_kraken_subscribe_json(
+        domain::SymbolID sym, std::size_t depth) {
+        return detail::build_kraken_symbol_op_json("subscribe", sym, depth, true);
+    }
+
+    [[nodiscard]] inline std::string build_kraken_unsubscribe_json(
+        domain::SymbolID sym, std::size_t depth) {
+        return detail::build_kraken_symbol_op_json("unsubscribe", sym, depth, false);
     }
 
 } // namespace adapters::exchanges

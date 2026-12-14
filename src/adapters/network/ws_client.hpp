@@ -108,6 +108,8 @@ private:
     std::chrono::seconds watchdog_timeout_{30};
     std::chrono::seconds reconnect_delay_{1};
     static constexpr std::chrono::seconds max_reconnect_delay_{30};
+    static constexpr std::chrono::seconds min_stable_uptime_{10};
+    std::chrono::steady_clock::time_point connected_since_{};
     uint64_t generation_{0};
     bool connected_{false};
     MessageCallback on_message_;
@@ -136,7 +138,7 @@ private:
         write_queue_.clear();
         ws_ = std::make_shared<WsStream>(ioc_, ctx_);
         buffer_ = std::make_shared<beast::flat_buffer>();
-        buffer_->reserve(4096);
+        buffer_->reserve(65536);
 
         resolver_.async_resolve(
             host_, port_,
@@ -219,6 +221,7 @@ private:
         if (ec) return fail(gen, ec, "ws_handshake");
 
         connected_ = true;
+        connected_since_ = std::chrono::steady_clock::now();
         std::cout << "[ws] connected to " << host_ << '\n';
 
         send_text(subscribe_msg_);
@@ -284,16 +287,20 @@ private:
         if (!is_active(gen)) return;
         if (ec) return fail(gen, ec, "read");
 
+        const auto now = std::chrono::steady_clock::now();
         const auto now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-            std::chrono::steady_clock::now().time_since_epoch()).count();
+            now.time_since_epoch()).count();
 
         reset_watchdog(gen);
-        reconnect_delay_ = std::chrono::seconds{1};
 
         const auto data = buffer_->data();
         const std::string_view msg(static_cast<const char*>(data.data()), data.size());
         if (!(is_pong_ && is_pong_(msg))) on_message_(msg, now_ns);
         if (!is_active(gen)) return;
+
+        if ((now - connected_since_) >= min_stable_uptime_) {
+            reconnect_delay_ = std::chrono::seconds{1};
+        }
 
         buffer_->consume(buffer_->size());
         do_read(gen);
