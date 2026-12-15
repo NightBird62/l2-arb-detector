@@ -12,10 +12,7 @@
 namespace adapters::console {
 
     [[nodiscard]] constexpr std::string_view to_string(domain::ExchangeID ex) noexcept {
-        constexpr std::array<std::string_view, static_cast<std::size_t>(domain::ExchangeID::Count)>
-            NAMES{"Bitvavo", "OKX", "Bybit", "Kraken"};
-        const auto idx = static_cast<std::size_t>(ex);
-        return (idx < NAMES.size()) ? NAMES[idx] : "Unknown";
+        return domain::exchange_to_string(ex);
     }
 
     [[nodiscard]] constexpr std::string_view to_string(domain::SymbolID sym) noexcept {

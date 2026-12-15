@@ -14,7 +14,7 @@ namespace domain {
 
     template <typename T>
     concept SignalSink = requires(T sink, const ArbitrageSignal& signal) {
-        { sink.on_signal(signal) } -> std::same_as<void>;
+        { sink.on_signal(signal) } noexcept -> std::same_as<bool>;
     };
 
     template <typename T>

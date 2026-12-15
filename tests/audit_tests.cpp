@@ -84,7 +84,7 @@ constexpr std::size_t EXPECTED_ASKS_OFFSET =
     24 + domain::BOOK_DEPTH * sizeof(domain::PriceLevel);
 static_assert(sizeof(domain::PriceLevel) == 16, "PriceLevel must be 16 bytes");
 static_assert(alignof(domain::PriceLevel) == 8, "PriceLevel alignment must be 8");
-static_assert(sizeof(domain::OrderBookTick) == EXPECTED_TICK_SIZE, "OrderBookTick must be 344 bytes");
+static_assert(sizeof(domain::OrderBookTick) == EXPECTED_TICK_SIZE, "OrderBookTick size mismatch");
 static_assert(alignof(domain::OrderBookTick) == 8, "OrderBookTick alignment must be 8");
 static_assert(std::is_trivially_copyable_v<domain::OrderBookTick>,
               "OrderBookTick must be trivially copyable");
@@ -101,8 +101,15 @@ void test_order_book_layout() {
     check_eq(alignof(domain::OrderBookTick), std::size_t{8}, "alignof(OrderBookTick) == 8");
     check(std::is_trivially_copyable_v<domain::OrderBookTick>, "OrderBookTick is trivially copyable");
     check(std::is_trivially_copyable_v<domain::ArbitrageSignal>, "ArbitrageSignal is trivially copyable");
-    check_eq(sizeof(domain::ArbitrageSignal), std::size_t{64}, "sizeof(ArbitrageSignal) == 64");
-    check_eq(alignof(domain::ArbitrageSignal), std::size_t{8}, "alignof(ArbitrageSignal) == 8");
+    check(std::is_standard_layout_v<domain::ArbitrageSignal>, "ArbitrageSignal is standard layout");
+    check_eq(sizeof(domain::ArbitrageSignal), std::size_t{128}, "sizeof(ArbitrageSignal) == 128");
+    check_eq(alignof(domain::ArbitrageSignal), std::size_t{64}, "alignof(ArbitrageSignal) == 64");
+    check_eq(domain::EXCHANGE_COUNT, std::size_t{4}, "EXCHANGE_COUNT == 4");
+    check(domain::exchange_to_string(domain::ExchangeID::Bitvavo) == "Bitvavo", "exchange_to_string(Bitvavo)");
+    check(domain::exchange_to_string(domain::ExchangeID::OKX) == "OKX", "exchange_to_string(OKX)");
+    check(domain::exchange_to_string(domain::ExchangeID::Bybit) == "Bybit", "exchange_to_string(Bybit)");
+    check(domain::exchange_to_string(domain::ExchangeID::Kraken) == "Kraken", "exchange_to_string(Kraken)");
+    check(domain::exchange_to_string(domain::ExchangeID::Count) == "UNKNOWN", "exchange_to_string(Count) == UNKNOWN");
 
     struct DummyConsumer {
         void on_tick(const domain::OrderBookTick&) {}
@@ -350,6 +357,90 @@ void test_types_conversions() {
     check(!mul_div_ceil(10, -1, 5).has_value(), "mul_div_ceil negative b returns nullopt");
     check(!mul_div_floor(i64_min, 1, 1).has_value(), "mul_div_floor INT64_MIN returns nullopt");
     check(!mul_div_ceil(1, i64_min, 1).has_value(), "mul_div_ceil INT64_MIN returns nullopt");
+
+    // 128-bit div_u128_floor / div_u128_ceil
+    check_eq(div_u128_floor(uint128_t{100}, 25).value_or(-1), int64_t{4},
+             "div_u128_floor exact division");
+    check_eq(div_u128_ceil(uint128_t{100}, 25).value_or(-1), int64_t{4},
+             "div_u128_ceil exact division");
+    check_eq(div_u128_floor(uint128_t{101}, 25).value_or(-1), int64_t{4},
+             "div_u128_floor fractional remainder=1 floors");
+    check_eq(div_u128_ceil(uint128_t{101}, 25).value_or(-1), int64_t{5},
+             "div_u128_ceil fractional remainder=1 ceils");
+    check_eq(div_u128_floor(uint128_t{124}, 25).value_or(-1), int64_t{4},
+             "div_u128_floor fractional remainder=denom-1 floors");
+    check_eq(div_u128_ceil(uint128_t{124}, 25).value_or(-1), int64_t{5},
+             "div_u128_ceil fractional remainder=denom-1 ceils");
+    check_eq(div_u128_floor(uint128_t{0}, 1).value_or(-1), int64_t{0},
+             "div_u128_floor zero numerator == 0");
+    check_eq(div_u128_ceil(uint128_t{0}, 1).value_or(-1), int64_t{0},
+             "div_u128_ceil zero numerator == 0");
+    check_eq(div_u128_floor(uint128_t{0}, i64_max).value_or(-1), int64_t{0},
+             "div_u128_floor zero numerator with INT64_MAX denom == 0");
+    check_eq(div_u128_ceil(uint128_t{0}, i64_max).value_or(-1), int64_t{0},
+             "div_u128_ceil zero numerator with INT64_MAX denom == 0");
+
+    // >64-bit numerator exact and fractional division
+    const uint128_t btc_notional_scaled =
+        static_cast<uint128_t>(btc_price) * static_cast<uint128_t>(btc_qty);
+    check_eq(div_u128_floor(btc_notional_scaled, QTY_SCALE).value_or(-1),
+             int64_t{105'262'654'320'975},
+             "div_u128_floor handles >64-bit exact BTC notional");
+    check_eq(div_u128_ceil(btc_notional_scaled, QTY_SCALE).value_or(-1),
+             int64_t{105'262'654'320'975},
+             "div_u128_ceil handles >64-bit exact BTC notional");
+    check_eq(div_u128_floor(btc_notional_scaled + 1, QTY_SCALE).value_or(-1),
+             int64_t{105'262'654'320'975},
+             "div_u128_floor handles >64-bit fractional BTC notional");
+    check_eq(div_u128_ceil(btc_notional_scaled + 1, QTY_SCALE).value_or(-1),
+             int64_t{105'262'654'320'976},
+             "div_u128_ceil handles >64-bit fractional BTC notional");
+
+    // Invalid denominators (denom <= 0)
+    check(!div_u128_floor(uint128_t{10}, 0).has_value(), "div_u128_floor denom == 0 returns nullopt");
+    check(!div_u128_ceil(uint128_t{10}, 0).has_value(), "div_u128_ceil denom == 0 returns nullopt");
+    check(!div_u128_floor(uint128_t{0}, 0).has_value(), "div_u128_floor 0/0 returns nullopt");
+    check(!div_u128_ceil(uint128_t{0}, 0).has_value(), "div_u128_ceil 0/0 returns nullopt");
+    check(!div_u128_floor(uint128_t{10}, -1).has_value(), "div_u128_floor denom == -1 returns nullopt");
+    check(!div_u128_ceil(uint128_t{10}, -1).has_value(), "div_u128_ceil denom == -1 returns nullopt");
+    check(!div_u128_floor(uint128_t{10}, i64_min).has_value(), "div_u128_floor denom == INT64_MIN returns nullopt");
+    check(!div_u128_ceil(uint128_t{10}, i64_min).has_value(), "div_u128_ceil denom == INT64_MIN returns nullopt");
+
+    // INT64_MAX exact boundary and overflow rejection
+    const uint128_t u_i64_max = static_cast<uint128_t>(i64_max);
+    check_eq(div_u128_floor(u_i64_max, 1).value_or(-1), i64_max,
+             "div_u128_floor(INT64_MAX, 1) == INT64_MAX");
+    check_eq(div_u128_ceil(u_i64_max, 1).value_or(-1), i64_max,
+             "div_u128_ceil(INT64_MAX, 1) == INT64_MAX");
+    check(!div_u128_floor(u_i64_max + 1, 1).has_value(),
+          "div_u128_floor(INT64_MAX + 1, 1) overflows and returns nullopt");
+    check(!div_u128_ceil(u_i64_max + 1, 1).has_value(),
+          "div_u128_ceil(INT64_MAX + 1, 1) overflows and returns nullopt");
+    check_eq(div_u128_floor(u_i64_max * 1000, 1000).value_or(-1), i64_max,
+             "div_u128_floor(INT64_MAX * 1000, 1000) == INT64_MAX");
+    check_eq(div_u128_ceil(u_i64_max * 1000, 1000).value_or(-1), i64_max,
+             "div_u128_ceil(INT64_MAX * 1000, 1000) == INT64_MAX");
+    check_eq(div_u128_floor(u_i64_max * 1000 + 1, 1000).value_or(-1), i64_max,
+             "div_u128_floor(INT64_MAX * 1000 + 1, 1000) == INT64_MAX");
+    check(!div_u128_ceil(u_i64_max * 1000 + 1, 1000).has_value(),
+          "div_u128_ceil(INT64_MAX * 1000 + 1, 1000) overflows INT64_MAX");
+    check_eq(div_u128_floor(u_i64_max * 1000 + 999, 1000).value_or(-1), i64_max,
+             "div_u128_floor(INT64_MAX * 1000 + 999, 1000) == INT64_MAX");
+    check(!div_u128_ceil(u_i64_max * 1000 + 999, 1000).has_value(),
+          "div_u128_ceil(INT64_MAX * 1000 + 999, 1000) overflows INT64_MAX");
+    check(!div_u128_floor((u_i64_max + 1) * 1000, 1000).has_value(),
+          "div_u128_floor((INT64_MAX + 1) * 1000, 1000) returns nullopt");
+    check(!div_u128_ceil((u_i64_max + 1) * 1000, 1000).has_value(),
+          "div_u128_ceil((INT64_MAX + 1) * 1000, 1000) returns nullopt");
+    const uint128_t u128_max = ~uint128_t{0};
+    check(!div_u128_floor(u128_max, 1).has_value(),
+          "div_u128_floor(UINT128_MAX, 1) returns nullopt");
+    check(!div_u128_ceil(u128_max, 1).has_value(),
+          "div_u128_ceil(UINT128_MAX, 1) returns nullopt");
+    check(!div_u128_floor(u128_max, i64_max).has_value(),
+          "div_u128_floor(UINT128_MAX, INT64_MAX) returns nullopt");
+    check(!div_u128_ceil(u128_max, i64_max).has_value(),
+          "div_u128_ceil(UINT128_MAX, INT64_MAX) returns nullopt");
 
     // Fee-adjusted effective price helpers
     const int64_t fee_10bps = bps_to_fixed_fee(10); // 100,000 (0.10%)
@@ -1237,7 +1328,8 @@ void test_kraken_parser() {
         check_eq(invalidated_calls, 0, "Kraken sci: zero invalidations");
     }
 
-    // 5.4 Sub-1e-8 dust consistency: "0.000000001" and "1e-9" handled identically
+    // 5.4 Sub-1e-8 dust consistency: "0.000000001" and "1e-9" stay in Kraken's CRC32 table
+    //     while being excluded from emitted OrderBookTick levels (only literal zero deletes)
     {
         int inv_dec = 0;
         int inv_sci = 0;
@@ -1253,42 +1345,55 @@ void test_kraken_parser() {
         check(p_dec.parse(init_snap, 300).has_value(), "Kraken dust: decimal parser snapshot loaded");
         check(p_sci.parse(init_snap, 300).has_value(), "Kraken dust: scientific parser snapshot loaded");
 
-        // Dust on a non-existent level: floors to 0 -> ignored without invalidating the book
+        // Dust on a new level (98.5) stays in CRC32 table with qty=0, omitted from emitted OrderBookTick
+        const uint32_t crc_with_new_dust = compute_kraken_crc_decimal(
+            init_asks, {{"100.0", "1.0"}, {"99.0", "2.0"}, {"98.5", "0.000000001"}});
         const std::string upd_new_dec = build_kraken_book_json(
-            "update", "ETH/EUR", {{"98.5", "0.000000001"}}, {}, init_crc);
+            "update", "ETH/EUR", {{"98.5", "0.000000001"}}, {}, crc_with_new_dust);
         const std::string upd_new_sci = build_kraken_book_json(
-            "update", "ETH/EUR", {{"98.5", "1e-9"}}, {}, init_crc);
+            "update", "ETH/EUR", {{"98.5", "1e-9"}}, {}, crc_with_new_dust);
 
         auto r_new_dec = p_dec.parse(upd_new_dec, 301);
         auto r_new_sci = p_sci.parse(upd_new_sci, 301);
         check(r_new_dec.has_value() && r_new_sci.has_value(),
-              "Kraken dust (new level): both 0.000000001 and 1e-9 keep book valid");
+              "Kraken dust (new level): both 0.000000001 and 1e-9 keep top-10 CRC32 valid");
         if (r_new_dec && r_new_sci) {
-            check_eq(static_cast<int>(r_new_dec->bid_count), static_cast<int>(r_new_sci->bid_count),
-                     "Kraken dust (new level): identical bid_count (2)");
             check_eq(static_cast<int>(r_new_dec->bid_count), 2,
-                     "Kraken dust (new level): dust level not inserted");
+                     "Kraken dust (new level): dust excluded from emitted OrderBookTick");
+            check_eq(static_cast<int>(r_new_sci->bid_count), 2,
+                     "Kraken dust (new level sci): dust excluded from emitted OrderBookTick");
         }
 
-        // Dust on an existing level (99.0): floors to 0 -> deletes level identically without invalidating
-        const uint32_t post_del_crc = compute_kraken_crc_decimal(init_asks, {{"100.0", "1.0"}});
+        // Dust on an existing level (99.0): updates CRC32 token to 0.000000001 without deleting from CRC table,
+        // while omitting 0-qty level from emitted OrderBookTick
+        const uint32_t crc_existing_dust = compute_kraken_crc_decimal(
+            init_asks, {{"100.0", "1.0"}, {"99.0", "0.000000001"}, {"98.5", "0.000000001"}});
         const std::string upd_ex_dec = build_kraken_book_json(
-            "update", "ETH/EUR", {{"99.0", "0.000000001"}}, {}, post_del_crc);
+            "update", "ETH/EUR", {{"99.0", "0.000000001"}}, {}, crc_existing_dust);
         const std::string upd_ex_sci = build_kraken_book_json(
-            "update", "ETH/EUR", {{"99.0", "1e-9"}}, {}, post_del_crc);
+            "update", "ETH/EUR", {{"99.0", "1e-9"}}, {}, crc_existing_dust);
 
         auto r_ex_dec = p_dec.parse(upd_ex_dec, 302);
         auto r_ex_sci = p_sci.parse(upd_ex_sci, 302);
         check(r_ex_dec.has_value() && r_ex_sci.has_value(),
-              "Kraken dust (existing level): both 0.000000001 and 1e-9 keep book valid");
+              "Kraken dust (existing level): both 0.000000001 and 1e-9 preserve CRC32");
         if (r_ex_dec && r_ex_sci) {
             check_eq(static_cast<int>(r_ex_dec->bid_count), 1,
-                     "Kraken dust (existing level): 0.000000001 floors to 0 and deletes level");
+                     "Kraken dust (existing level): 0.000000001 omitted from OrderBookTick");
             check_eq(static_cast<int>(r_ex_sci->bid_count), 1,
-                     "Kraken dust (existing level): 1e-9 floors to 0 and deletes level");
+                     "Kraken dust (existing level): 1e-9 omitted from OrderBookTick");
             check_eq(r_ex_dec->bids[0].price, r_ex_sci->bids[0].price,
                      "Kraken dust (existing level): identical remaining best bid");
         }
+
+        // Literal zero ("0" / "0.0") explicitly deletes levels from CRC32 table
+        const uint32_t post_del_crc = compute_kraken_crc_decimal(init_asks, {{"100.0", "1.0"}});
+        auto r_del_dec = p_dec.parse(
+            build_kraken_book_json("update", "ETH/EUR", {{"99.0", "0"}, {"98.5", "0.0"}}, {}, post_del_crc), 303);
+        auto r_del_sci = p_sci.parse(
+            build_kraken_book_json("update", "ETH/EUR", {{"99.0", "0.0"}, {"98.5", "0"}}, {}, post_del_crc), 303);
+        check(r_del_dec.has_value() && r_del_sci.has_value(),
+              "Kraken dust: literal zero deletes levels and validates post_del_crc");
         check_eq(inv_dec, 0, "Kraken dust: decimal parser zero invalidations");
         check_eq(inv_sci, 0, "Kraken dust: scientific parser zero invalidations");
     }

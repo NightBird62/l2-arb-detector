@@ -10,11 +10,20 @@
 // Single source of truth for canonical trading pairs (exchange-agnostic):
 // X(EnumName, CanonicalName)
 #define DOMAIN_SYMBOL_LIST(X) \
-    X(BTCEUR,  "BTC-EUR")     \
-    X(ETHEUR,  "ETH-EUR")     \
-    X(SOLEUR,  "SOL-EUR")     \
-    X(BTCUSDC, "BTC-USDC")    \
-    X(SOLUSDC, "SOL-USDC")
+    X(BTCEUR,   "BTC-EUR")    \
+    X(ETHEUR,   "ETH-EUR")    \
+    X(SOLEUR,   "SOL-EUR")    \
+    X(BTCUSDC,  "BTC-USDC")   \
+    X(ETHUSDC,  "ETH-USDC")   \
+    X(SOLUSDC,  "SOL-USDC")   \
+    X(XRPEUR,   "XRP-EUR")    \
+    X(XRPUSDC,  "XRP-USDC")   \
+    X(LINKEUR,  "LINK-EUR")   \
+    X(LINKUSDC, "LINK-USDC")  \
+    X(ADAEUR,   "ADA-EUR")    \
+    X(ADAUSDC,  "ADA-USDC")   \
+    X(SUIEUR,   "SUI-EUR")    \
+    X(ARBEUR,   "ARB-EUR")
 
 namespace domain {
 
@@ -40,7 +49,11 @@ namespace domain {
         Count
     };
 
-    constexpr std::size_t SYMBOL_COUNT = static_cast<std::size_t>(SymbolID::Count);
+    inline constexpr std::size_t EXCHANGE_COUNT = static_cast<std::size_t>(ExchangeID::Count);
+    inline constexpr std::size_t SYMBOL_COUNT   = static_cast<std::size_t>(SymbolID::Count);
+
+    __extension__ using int128_t  = __int128;
+    __extension__ using uint128_t = unsigned __int128;
 
     [[nodiscard]] constexpr std::string_view symbol_to_string(SymbolID sym) noexcept {
         constexpr std::array<std::string_view, SYMBOL_COUNT> NAMES{
@@ -52,14 +65,20 @@ namespace domain {
         return (idx < NAMES.size()) ? NAMES[idx] : "UNKNOWN";
     }
 
+    [[nodiscard]] constexpr std::string_view exchange_to_string(ExchangeID ex) noexcept {
+        constexpr std::array<std::string_view, EXCHANGE_COUNT> NAMES{
+            "Bitvavo", "OKX", "Bybit", "Kraken"
+        };
+        const auto idx = static_cast<std::size_t>(ex);
+        return (idx < NAMES.size()) ? NAMES[idx] : "UNKNOWN";
+    }
+
     enum class OrderType : uint8_t {
         Ask = 0,
         Bid = 1
     };
 
     namespace detail {
-
-        __extension__ using int128_t = __int128;
 
         // Subtract 1024 (1 ULP at 2^62) so double representation stays strictly below INT64_MAX
         constexpr double MAX_SAFE_SCALED =
@@ -108,6 +127,20 @@ namespace domain {
             return static_cast<int64_t>(quot);
         }
 
+        // Checked narrowing division of uint128_t by positive int64_t; guards against int64_t overflow
+        template <bool Ceil>
+        [[nodiscard]] constexpr std::optional<int64_t> div_u128(
+            uint128_t num, int64_t denom) noexcept {
+            if (denom <= 0) return std::nullopt;
+            const uint128_t d = static_cast<uint128_t>(denom);
+            uint128_t quot = num / d;
+            if constexpr (Ceil) {
+                if (num % d != 0) ++quot;
+            }
+            if (quot > static_cast<uint128_t>(std::numeric_limits<int64_t>::max())) return std::nullopt;
+            return static_cast<int64_t>(quot);
+        }
+
     } // namespace detail
 
     // Conservative price conversion: Ask -> ceil, Bid -> floor
@@ -143,6 +176,16 @@ namespace domain {
     [[nodiscard]] constexpr std::optional<int64_t> mul_div_ceil(
         int64_t a, int64_t b, int64_t denom) noexcept {
         return detail::mul_div<true>(a, b, denom);
+    }
+
+    [[nodiscard]] constexpr std::optional<int64_t> div_u128_floor(
+        uint128_t num, int64_t denom) noexcept {
+        return detail::div_u128<false>(num, denom);
+    }
+
+    [[nodiscard]] constexpr std::optional<int64_t> div_u128_ceil(
+        uint128_t num, int64_t denom) noexcept {
+        return detail::div_u128<true>(num, denom);
     }
 
     // Conservative fee-adjusted prices: buy -> ceil, sell -> floor

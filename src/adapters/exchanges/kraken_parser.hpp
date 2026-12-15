@@ -179,12 +179,21 @@ namespace adapters::exchanges {
             domain::OrderBookTick tick{};
             tick.exchange         = domain::ExchangeID::Kraken;
             tick.symbol           = *symbol;
-            tick.bid_count        = static_cast<uint8_t>(std::min<std::size_t>(book.bid_count, domain::BOOK_DEPTH));
-            tick.ask_count        = static_cast<uint8_t>(std::min<std::size_t>(book.ask_count, domain::BOOK_DEPTH));
             tick.local_recv_ts_ns = local_recv_ts_ns;
             tick.exchange_ts_ms   = exchange_ts_ms;
-            for (uint8_t i = 0; i < tick.bid_count; ++i) tick.bids[i] = book.bids[i].level;
-            for (uint8_t i = 0; i < tick.ask_count; ++i) tick.asks[i] = book.asks[i].level;
+            for (uint8_t i = 0; i < book.bid_count && tick.bid_count < domain::BOOK_DEPTH; ++i) {
+                if (book.bids[i].level.qty > 0) {
+                    tick.bids[tick.bid_count++] = book.bids[i].level;
+                }
+            }
+            for (uint8_t i = 0; i < book.ask_count && tick.ask_count < domain::BOOK_DEPTH; ++i) {
+                if (book.asks[i].level.qty > 0) {
+                    tick.asks[tick.ask_count++] = book.asks[i].level;
+                }
+            }
+            if (tick.bid_count == 0 || tick.ask_count == 0) {
+                return std::nullopt;
+            }
             return tick;
         }
 
@@ -223,7 +232,8 @@ namespace adapters::exchanges {
                              int64_t price,
                              int64_t qty,
                              const ChecksumToken& price_tok,
-                             const ChecksumToken& qty_tok) noexcept {
+                             const ChecksumToken& qty_tok,
+                             bool is_delete) noexcept {
                 const bool is_bid = (side == domain::OrderType::Bid);
                 auto& levels = is_bid ? bids : asks;
                 uint8_t& count = is_bid ? bid_count : ask_count;
@@ -238,7 +248,7 @@ namespace adapters::exchanges {
                 const auto idx = static_cast<std::size_t>(it - begin);
 
                 if (idx < count && levels[idx].level.price == price) {
-                    if (qty == 0) {
+                    if (is_delete) {
                         for (std::size_t i = idx; i + 1 < count; ++i) levels[i] = levels[i + 1];
                         --count;
                     } else {
@@ -249,7 +259,7 @@ namespace adapters::exchanges {
                     return;
                 }
 
-                if (qty == 0 || idx >= MAX_TRACKED_LEVELS) return;
+                if (is_delete || idx >= MAX_TRACKED_LEVELS) return;
 
                 const std::size_t new_count =
                     std::min<std::size_t>(static_cast<std::size_t>(count) + 1, MAX_TRACKED_LEVELS);
@@ -399,7 +409,8 @@ namespace adapters::exchanges {
                 const auto qty_tok   = format_checksum_token(qty_sv);
                 if (!price || !qty || !price_tok || !qty_tok || *price <= 0 || *qty < 0) return false;
 
-                book.apply_level(side, *price, *qty, *price_tok, *qty_tok);
+                const bool is_delete = is_literal_zero_token(qty_sv);
+                book.apply_level(side, *price, *qty, *price_tok, *qty_tok, is_delete);
             }
             return true;
         }

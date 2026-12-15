@@ -54,3 +54,18 @@ target_link_libraries(audit_tests PRIVATE
 )
 
 add_test(NAME audit_tests COMMAND audit_tests)
+
+add_executable(engine_tests
+    tests/engine_tests.cpp
+)
+
+target_include_directories(engine_tests PRIVATE src)
+
+if(MSVC)
+    target_compile_options(engine_tests PRIVATE /W4)
+else()
+    target_compile_options(engine_tests PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+set_target_properties(engine_tests PROPERTIES COMPILE_WARNING_AS_ERROR ON)
+
+add_test(NAME engine_tests COMMAND engine_tests)

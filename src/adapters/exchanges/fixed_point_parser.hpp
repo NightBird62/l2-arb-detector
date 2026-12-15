@@ -85,6 +85,25 @@ namespace adapters::exchanges {
         return sv.find_first_of("eE") != std::string_view::npos;
     }
 
+    // Distinguishes an explicit zero deletion ("0", "0.0", "0e0") from positive sub-1e-8 dust ("0.000000001", "1e-9").
+    [[nodiscard]] constexpr bool is_literal_zero_token(std::string_view num_tok) noexcept {
+        if (num_tok.empty()) return false;
+        const std::size_t exp_pos = num_tok.find_first_of("eE");
+        const std::string_view mantissa = num_tok.substr(0, exp_pos);
+        bool seen_zero = false;
+        bool seen_dot = false;
+        for (const char c : mantissa) {
+            if (c == '0') {
+                seen_zero = true;
+            } else if (c == '.' && !seen_dot) {
+                seen_dot = true;
+            } else {
+                return false;
+            }
+        }
+        return seen_zero;
+    }
+
     // Extracts a raw JSON number token and rejects trailing non-delimiter garbage.
     [[nodiscard]] constexpr std::string_view trim_json_number(std::string_view raw) noexcept {
         std::size_t start = 0;

@@ -16,11 +16,20 @@ namespace adapters::exchanges {
     };
 
     inline constexpr auto SYMBOL_TABLE = std::to_array<SymbolNames>({
-        {domain::SymbolID::BTCEUR,  "BTC-EUR",  "BTC/EUR"},
-        {domain::SymbolID::ETHEUR,  "ETH-EUR",  "ETH/EUR"},
-        {domain::SymbolID::SOLEUR,  "SOL-EUR",  "SOL/EUR"},
-        {domain::SymbolID::BTCUSDC, "BTC-USDC", "BTC/USDC"},
-        {domain::SymbolID::SOLUSDC, "SOL-USDC", "SOL/USDC"},
+        { domain::SymbolID::BTCEUR,   "BTC-EUR",   "BTC/EUR"   },
+        { domain::SymbolID::ETHEUR,   "ETH-EUR",   "ETH/EUR"   },
+        { domain::SymbolID::SOLEUR,   "SOL-EUR",   "SOL/EUR"   },
+        { domain::SymbolID::BTCUSDC,  "BTC-USDC",  "BTC/USDC"  },
+        { domain::SymbolID::ETHUSDC,  "ETH-USDC",  "ETH/USDC"  },
+        { domain::SymbolID::SOLUSDC,  "SOL-USDC",  "SOL/USDC"  },
+        { domain::SymbolID::XRPEUR,   "XRP-EUR",   "XRP/EUR"   },
+        { domain::SymbolID::XRPUSDC,  "XRP-USDC",  "XRP/USDC"  },
+        { domain::SymbolID::LINKEUR,  "LINK-EUR",  "LINK/EUR"  },
+        { domain::SymbolID::LINKUSDC, "LINK-USDC", "LINK/USDC" },
+        { domain::SymbolID::ADAEUR,   "ADA-EUR",   "ADA/EUR"   },
+        { domain::SymbolID::ADAUSDC,  "ADA-USDC",  "ADA/USDC"  },
+        { domain::SymbolID::SUIEUR,   "SUI-EUR",   "SUI/EUR"   },
+        { domain::SymbolID::ARBEUR,   "ARB-EUR",   "ARB/EUR"   }
     });
 
     static_assert(SYMBOL_TABLE.size() == domain::SYMBOL_COUNT,

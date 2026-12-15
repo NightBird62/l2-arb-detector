@@ -36,17 +36,43 @@ namespace domain {
         std::array<PriceLevel, BOOK_DEPTH> asks{};
     };
 
-    struct ArbitrageSignal {
-        SymbolID   symbol{};
-        ExchangeID buy_exchange{};          // walk asks
-        ExchangeID sell_exchange{};         // walk bids
-        int64_t    detected_ts_ns{0};       // steady_clock, ns
-        int64_t    target_qty{0};           // scaled by QTY_SCALE
-        int64_t    effective_buy_price{0};  // conservative fee-adjusted VWAP buy (PRICE_SCALE)
-        int64_t    effective_sell_price{0}; // conservative fee-adjusted VWAP sell (PRICE_SCALE)
-        int64_t    net_profit_per_unit{0};  // net profit per base unit after fees (PRICE_SCALE)
-        int64_t    net_profit_quote{0};     // total estimated net profit in quote currency (PRICE_SCALE)
-        int64_t    spread_bps{0};           // conservative floored net spread in basis points
+    struct alignas(64) ArbitrageSignal {
+        // Header (8 bytes)
+        SymbolID   symbol{};                 // 2B
+        ExchangeID buy_exchange{};           // 1B (walk asks)
+        ExchangeID sell_exchange{};          // 1B (walk bids)
+        uint8_t    buy_levels_used{0};       // 1B (1..BOOK_DEPTH)
+        uint8_t    sell_levels_used{0};      // 1B (1..BOOK_DEPTH)
+        uint16_t   reserved_{0};             // 2B explicit padding
+
+        // Spreads & diagnostics (16 bytes; offset 8..23)
+        int32_t    gross_spread_bps{0};      // floored VWAP pre-fee spread in bps
+        int32_t    net_spread_bps{0};        // floored VWAP post-fee spread in bps
+        int32_t    exchange_ts_diff_ms{0};   // |buy.exchange_ts_ms - sell.exchange_ts_ms| (0 if unavailable, clamped to INT32_MAX)
+        int32_t    reserved2_{0};            // 4B explicit padding
+
+        // Timing & execution sizing (24 bytes; offset 24..47)
+        int64_t    detected_ts_ns{0};        // steady_clock ns of triggering tick
+        int64_t    book_staleness_ns{0};     // |buy.local_recv_ts_ns - sell.local_recv_ts_ns|
+        int64_t    target_qty{0};            // executable base qty (QTY_SCALE)
+
+        // Top-of-book & IOC limit prices (32 bytes; offset 48..79)
+        int64_t    top_ask_price{0};         // best ask on buy_exchange (PRICE_SCALE)
+        int64_t    top_bid_price{0};         // best bid on sell_exchange (PRICE_SCALE)
+        int64_t    limit_buy_price{0};       // worst walked ask price for IOC buy limit (PRICE_SCALE)
+        int64_t    limit_sell_price{0};      // worst walked bid price for IOC sell limit (PRICE_SCALE)
+
+        // VWAP, effective prices & profitability (48 bytes; offset 80..127 -> Total = 128 bytes)
+        int64_t    vwap_buy_price{0};        // raw conservative VWAP buy, ceiled (PRICE_SCALE)
+        int64_t    vwap_sell_price{0};       // raw conservative VWAP sell, floored (PRICE_SCALE)
+        int64_t    effective_buy_price{0};   // fee-adjusted VWAP buy, ceiled (PRICE_SCALE)
+        int64_t    effective_sell_price{0};  // fee-adjusted VWAP sell, floored (PRICE_SCALE)
+        int64_t    buy_notional_quote{0};    // total buy-side cost incl. fees, ceiled (PRICE_SCALE)
+        int64_t    net_profit_quote{0};      // total conservative net profit in quote (PRICE_SCALE)
+
+        [[nodiscard]] constexpr int64_t net_profit_per_unit() const noexcept {
+            return effective_sell_price - effective_buy_price;
+        }
     };
 
     static_assert(std::is_trivially_copyable_v<OrderBookTick>,
@@ -55,7 +81,9 @@ namespace domain {
                   "ArbitrageSignal must remain trivially copyable for lock-free queues");
     static_assert(std::is_standard_layout_v<ArbitrageSignal>,
                   "ArbitrageSignal must remain standard layout");
-    static_assert(sizeof(ArbitrageSignal) == 64,
-                  "ArbitrageSignal should fit cleanly in a single 64-byte cache line");
+    static_assert(sizeof(ArbitrageSignal) == 128,
+                  "ArbitrageSignal should fit cleanly in two 64-byte cache lines");
+    static_assert(alignof(ArbitrageSignal) == 64,
+                  "ArbitrageSignal must be 64-byte cache-line aligned");
 
 } // namespace domain

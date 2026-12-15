@@ -20,6 +20,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace adapters::network {
 
@@ -77,7 +78,7 @@ public:
     }
 
     void send_text(std::string msg) {
-        if (!connected_ || !ws_ || msg.empty()) return;
+        if (!connected_ || !session_ || msg.empty()) return;
         const bool write_in_progress = !write_queue_.empty();
         write_queue_.push_back(std::make_shared<const std::string>(std::move(msg)));
         if (!write_in_progress) do_write(generation_);
@@ -90,14 +91,37 @@ public:
 private:
     using WsStream = websocket::stream<beast::ssl_stream<beast::tcp_stream>>;
 
+    struct Session {
+        WsStream ws;
+        beast::flat_buffer buffer;
+        uint64_t gen;
+        uint32_t in_flight{0};
+
+        Session(net::io_context& ioc, ssl::context& ctx, uint64_t g)
+            : ws(ioc, ctx), gen(g) {
+            buffer.reserve(65536);
+        }
+    };
+
+    struct SessionOpGuard {
+        WsClient& owner;
+        uint64_t gen;
+        bool active{true};
+
+        SessionOpGuard(WsClient& o, uint64_t g) noexcept : owner(o), gen(g) {}
+        ~SessionOpGuard() {
+            if (active) owner.release_session_op(gen);
+        }
+    };
+
     net::io_context& ioc_;
     ssl::context& ctx_;
     tcp::resolver resolver_;
-    std::shared_ptr<WsStream> ws_;
+    std::unique_ptr<Session> session_;
+    std::vector<std::unique_ptr<Session>> retiring_sessions_;
     net::steady_timer ping_timer_;
     net::steady_timer watchdog_timer_;
     net::steady_timer reconnect_timer_;
-    std::shared_ptr<beast::flat_buffer> buffer_;
     std::deque<std::shared_ptr<const std::string>> write_queue_;
     std::string host_;
     std::string port_;
@@ -110,6 +134,7 @@ private:
     static constexpr std::chrono::seconds max_reconnect_delay_{30};
     static constexpr std::chrono::seconds min_stable_uptime_{10};
     std::chrono::steady_clock::time_point connected_since_{};
+    std::chrono::steady_clock::time_point last_rx_ts_{};
     uint64_t generation_{0};
     bool connected_{false};
     MessageCallback on_message_;
@@ -117,7 +142,21 @@ private:
     PongMatcher is_pong_;
 
     [[nodiscard]] bool is_active(uint64_t gen) const noexcept {
-        return connected_ && gen == generation_;
+        return connected_ && gen == generation_ && session_ && session_->gen == gen;
+    }
+
+    void release_session_op(uint64_t gen) noexcept {
+        if (session_ && session_->gen == gen) {
+            if (session_->in_flight > 0) --session_->in_flight;
+            return;
+        }
+        for (auto it = retiring_sessions_.begin(); it != retiring_sessions_.end(); ++it) {
+            if ((*it)->gen == gen) {
+                if ((*it)->in_flight > 0) --(*it)->in_flight;
+                if ((*it)->in_flight == 0) retiring_sessions_.erase(it);
+                return;
+            }
+        }
     }
 
     void reset_session() {
@@ -125,20 +164,21 @@ private:
         ping_timer_.cancel();
         watchdog_timer_.cancel();
         reconnect_timer_.cancel();
-        if (ws_) {
-            beast::get_lowest_layer(*ws_).close();
-            ws_.reset();
+        if (session_) {
+            beast::get_lowest_layer(session_->ws).close();
+            if (session_->in_flight > 0) {
+                retiring_sessions_.push_back(std::move(session_));
+            } else {
+                session_.reset();
+            }
         }
         write_queue_.clear();
-        buffer_.reset();
         connected_ = false;
     }
 
     void connect(uint64_t gen) {
         write_queue_.clear();
-        ws_ = std::make_shared<WsStream>(ioc_, ctx_);
-        buffer_ = std::make_shared<beast::flat_buffer>();
-        buffer_->reserve(65536);
+        session_ = std::make_unique<Session>(ioc_, ctx_, gen);
 
         resolver_.async_resolve(
             host_, port_,
@@ -149,14 +189,15 @@ private:
     }
 
     void on_resolve(uint64_t gen, beast::error_code ec, tcp::resolver::results_type results) {
-        if (gen != generation_) return;
+        if (gen != generation_ || !session_ || session_->gen != gen) return;
         if (ec) return fail(gen, ec, "resolve");
 
-        auto& lowest = beast::get_lowest_layer(*ws_);
+        auto& lowest = beast::get_lowest_layer(session_->ws);
         lowest.expires_after(std::chrono::seconds(10));
+        ++session_->in_flight;
         lowest.async_connect(
             results,
-            [self = shared_from_this(), gen, ws = ws_](
+            [self = shared_from_this(), gen](
                 beast::error_code connect_ec, tcp::resolver::results_type::endpoint_type ep) {
                 self->on_connect(gen, connect_ec, ep);
             });
@@ -165,82 +206,92 @@ private:
     void on_connect(uint64_t gen,
                     beast::error_code ec,
                     tcp::resolver::results_type::endpoint_type ep) {
-        if (gen != generation_) return;
+        SessionOpGuard op_guard(*this, gen);
+        if (gen != generation_ || !session_ || session_->gen != gen) return;
         if (ec) return fail(gen, ec, "connect");
 
-        auto& lowest = beast::get_lowest_layer(*ws_);
+        auto& lowest = beast::get_lowest_layer(session_->ws);
         beast::error_code nodelay_ec;
         static_cast<void>(lowest.socket().set_option(tcp::no_delay(true), nodelay_ec));
 
-        if (!SSL_set_tlsext_host_name(ws_->next_layer().native_handle(), host_.c_str())) {
+        if (!SSL_set_tlsext_host_name(session_->ws.next_layer().native_handle(), host_.c_str())) {
             return fail(gen,
                         beast::error_code(static_cast<int>(::ERR_get_error()),
                                           net::error::get_ssl_category()),
                         "sni");
         }
 
-        ws_->next_layer().set_verify_callback(ssl::host_name_verification(host_));
+        session_->ws.next_layer().set_verify_callback(ssl::host_name_verification(host_));
         const std::string ws_host = host_ + ':' + std::to_string(ep.port());
 
         lowest.expires_after(std::chrono::seconds(10));
-        ws_->next_layer().async_handshake(
+        ++session_->in_flight;
+        session_->ws.next_layer().async_handshake(
             ssl::stream_base::client,
-            [self = shared_from_this(), gen, ws = ws_, ws_host](beast::error_code ssl_ec) {
+            [self = shared_from_this(), gen, ws_host](beast::error_code ssl_ec) {
                 self->on_ssl_handshake(gen, ssl_ec, ws_host);
             });
     }
 
     void on_ssl_handshake(uint64_t gen, beast::error_code ec, const std::string& ws_host) {
-        if (gen != generation_) return;
+        SessionOpGuard op_guard(*this, gen);
+        if (gen != generation_ || !session_ || session_->gen != gen) return;
         if (ec) return fail(gen, ec, "ssl_handshake");
 
-        beast::get_lowest_layer(*ws_).expires_never();
-        ws_->read_message_max(DEFAULT_MAX_FRAME_BYTES);
-        ws_->set_option(websocket::stream_base::timeout::suggested(beast::role_type::client));
+        beast::get_lowest_layer(session_->ws).expires_never();
+        session_->ws.read_message_max(DEFAULT_MAX_FRAME_BYTES);
+        session_->ws.set_option(
+            websocket::stream_base::timeout::suggested(beast::role_type::client));
 
-        // Capture weak_from_this() to avoid a WsClient -> ws_ -> control_callback -> WsClient cycle
-        ws_->control_callback(
+        // Capture weak_from_this() to avoid any shared_ptr cycle
+        session_->ws.control_callback(
             [weak = weak_from_this(), gen](websocket::frame_type kind, beast::string_view) {
                 if (auto self = weak.lock()) {
                     if ((kind == websocket::frame_type::pong || kind == websocket::frame_type::ping) &&
                         self->is_active(gen)) {
-                        self->reset_watchdog(gen);
+                        self->last_rx_ts_ = std::chrono::steady_clock::now();
                     }
                 }
             });
 
-        ws_->async_handshake(
+        ++session_->in_flight;
+        session_->ws.async_handshake(
             ws_host, target_,
-            [self = shared_from_this(), gen, ws = ws_](beast::error_code ws_ec) {
+            [self = shared_from_this(), gen](beast::error_code ws_ec) {
                 self->on_handshake(gen, ws_ec);
             });
     }
 
     void on_handshake(uint64_t gen, beast::error_code ec) {
-        if (gen != generation_) return;
+        SessionOpGuard op_guard(*this, gen);
+        if (gen != generation_ || !session_ || session_->gen != gen) return;
         if (ec) return fail(gen, ec, "ws_handshake");
 
+        const auto now = std::chrono::steady_clock::now();
         connected_ = true;
-        connected_since_ = std::chrono::steady_clock::now();
+        connected_since_ = now;
+        last_rx_ts_ = now;
         std::cout << "[ws] connected to " << host_ << '\n';
 
         send_text(subscribe_msg_);
         do_read(gen);
         schedule_ping(gen);
-        reset_watchdog(gen);
+        schedule_watchdog(gen);
     }
 
     void do_write(uint64_t gen) {
-        if (!connected_ || !ws_ || write_queue_.empty()) return;
+        if (!is_active(gen) || write_queue_.empty()) return;
         auto payload = write_queue_.front();
-        ws_->async_write(
+        ++session_->in_flight;
+        session_->ws.async_write(
             net::buffer(*payload),
-            [self = shared_from_this(), gen, ws = ws_, payload](beast::error_code ec, std::size_t) {
+            [self = shared_from_this(), gen, payload](beast::error_code ec, std::size_t) {
                 self->on_write(gen, ec);
             });
     }
 
     void on_write(uint64_t gen, beast::error_code ec) {
+        SessionOpGuard op_guard(*this, gen);
         if (!is_active(gen)) return;
         if (ec) return fail(gen, ec, "write");
         if (write_queue_.empty()) return;
@@ -250,7 +301,7 @@ private:
     }
 
     void schedule_ping(uint64_t gen) {
-        if (ping_payload_.empty() || !connected_) return;
+        if (ping_payload_.empty() || !is_active(gen)) return;
         ping_timer_.expires_after(ping_interval_);
         ping_timer_.async_wait([self = shared_from_this(), gen](beast::error_code ec) {
             if (ec || !self->is_active(gen)) return;
@@ -259,31 +310,35 @@ private:
         });
     }
 
-    void reset_watchdog(uint64_t gen) {
-        if (!connected_) return;
-        watchdog_timer_.expires_after(watchdog_timeout_);
+    void schedule_watchdog(uint64_t gen) {
+        if (!is_active(gen)) return;
+        const auto check_interval = std::max(std::chrono::seconds{1}, watchdog_timeout_ / 2);
+        watchdog_timer_.expires_after(check_interval);
         watchdog_timer_.async_wait([self = shared_from_this(), gen](beast::error_code ec) {
             if (ec || !self->is_active(gen)) return;
-            if (self->watchdog_timer_.expiry() > net::steady_timer::clock_type::now()) return;
-            if (!self->ws_ || !beast::get_lowest_layer(*self->ws_).socket().is_open()) return;
-
-            std::cerr << "[ws error] watchdog timeout: no data for "
-                      << self->watchdog_timeout_.count() << "s\n";
-            self->ping_timer_.cancel();
-            beast::get_lowest_layer(*self->ws_).close();
+            const auto now = std::chrono::steady_clock::now();
+            if ((now - self->last_rx_ts_) >= self->watchdog_timeout_) {
+                std::cerr << "[ws error] watchdog timeout: no data for "
+                          << self->watchdog_timeout_.count() << "s\n";
+                self->fail(gen, net::error::timed_out, "watchdog timeout");
+                return;
+            }
+            self->schedule_watchdog(gen);
         });
     }
 
     void do_read(uint64_t gen) {
-        if (!connected_ || !ws_ || !buffer_) return;
-        ws_->async_read(
-            *buffer_,
-            [self = shared_from_this(), gen, ws = ws_, buf = buffer_](beast::error_code ec, std::size_t) {
+        if (!is_active(gen)) return;
+        ++session_->in_flight;
+        session_->ws.async_read(
+            session_->buffer,
+            [self = shared_from_this(), gen](beast::error_code ec, std::size_t) {
                 self->on_read(gen, ec);
             });
     }
 
     void on_read(uint64_t gen, beast::error_code ec) {
+        SessionOpGuard op_guard(*this, gen);
         if (!is_active(gen)) return;
         if (ec) return fail(gen, ec, "read");
 
@@ -291,9 +346,9 @@ private:
         const auto now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
             now.time_since_epoch()).count();
 
-        reset_watchdog(gen);
+        last_rx_ts_ = now;
 
-        const auto data = buffer_->data();
+        const auto data = session_->buffer.data();
         const std::string_view msg(static_cast<const char*>(data.data()), data.size());
         if (!(is_pong_ && is_pong_(msg))) on_message_(msg, now_ns);
         if (!is_active(gen)) return;
@@ -302,7 +357,9 @@ private:
             reconnect_delay_ = std::chrono::seconds{1};
         }
 
-        buffer_->consume(buffer_->size());
+        session_->buffer.consume(session_->buffer.size());
+        op_guard.active = false;
+        release_session_op(gen);
         do_read(gen);
     }
 
