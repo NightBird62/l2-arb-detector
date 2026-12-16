@@ -61,10 +61,7 @@ add_executable(engine_tests
 
 target_include_directories(engine_tests PRIVATE src)
 
-if(MSVC)
-    target_compile_options(engine_tests PRIVATE /W4)
-else()
-    target_compile_options(engine_tests PRIVATE -Wall -Wextra -Wpedantic)
+target_compile_options(engine_tests PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 set_target_properties(engine_tests PROPERTIES COMPILE_WARNING_AS_ERROR ON)
 
