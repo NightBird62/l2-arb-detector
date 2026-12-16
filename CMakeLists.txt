@@ -39,11 +39,7 @@ add_executable(audit_tests
 
 target_include_directories(audit_tests PRIVATE src)
 
-if(MSVC)
-    target_compile_options(audit_tests PRIVATE /W4)
-else()
-    target_compile_options(audit_tests PRIVATE -Wall -Wextra -Wpedantic)
-endif()
+target_compile_options(audit_tests PRIVATE -Wall -Wextra -Wpedantic)
 set_target_properties(audit_tests PROPERTIES COMPILE_WARNING_AS_ERROR ON)
 
 target_link_libraries(audit_tests PRIVATE
@@ -62,7 +58,6 @@ add_executable(engine_tests
 target_include_directories(engine_tests PRIVATE src)
 
 target_compile_options(engine_tests PRIVATE -Wall -Wextra -Wpedantic)
-endif()
 set_target_properties(engine_tests PROPERTIES COMPILE_WARNING_AS_ERROR ON)
 
 add_test(NAME engine_tests COMMAND engine_tests)
