@@ -1,5 +1,7 @@
 build/
 build-asan/
+benchmarks/data/
+build-bench/
 out/
 vcpkg/
 vcpkg_installed/

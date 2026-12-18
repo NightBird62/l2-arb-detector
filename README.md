@@ -67,6 +67,41 @@ Supported CLI flags (`./build/bot --help`):
 - `--max-notional <q>`: Maximum buy notional in quote units (`0` = uncapped, default: `0`).
 - `--cooldown-ms <ms>`: Per-direction signal cooldown in milliseconds (default: `2000`).
 
+## Benchmarks
+
+End-to-end hot-path latency (`OkxBookParser::parse` with `simdjson`, 400-level L2 order book maintenance, and `ArbitrageEngine::on_tick` bidirectional fixed-point evaluation against a seeded peer book), measured on 50,000 recorded OKX L2 frames (5,000 warm-up, 45,000 measured, 0 sequence invalidations).
+
+- **CPU**: AMD Ryzen 5 8645HS (single-core pinned via `taskset -c 0`)
+- **Build**: Release (`-O3 -march=native -DNDEBUG`)
+
+| Metric | Value |
+| --- | --- |
+| `p50` | `3.56 µs` |
+| `p95` | `9.50 µs` |
+| `p99` | `16.62 µs` |
+| `p99.9` | `26.12 µs` |
+| `Throughput` | `~196,365 msg/s` |
+
+### Reproduce
+
+1. Record live OKX L2 frames for `BTC-USDC`, `ETH-USDC`:
+
+```bash
+cd benchmarks && uv run --with websockets python record_frames.py && cd ..
+```
+
+2. Build the benchmark target:
+
+```bash
+cmake -B build-bench -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS_RELEASE="-O3 -march=native -DNDEBUG" -DCMAKE_TOOLCHAIN_FILE=./vcpkg/scripts/buildsystems/vcpkg.cmake -DBUILD_BENCHMARKS=ON && cmake --build build-bench --target benchmark_l2 -j
+```
+
+3. Run pinned to a single core:
+
+```bash
+taskset -c 0 ./build-bench/benchmark_l2 benchmarks/data/frames.ndjson
+```
+
 ## Current Limitations
 
 - **Detection only**: Signals are formatted and printed to stdout via `ConsoleSignalSink`. There is no live order execution, private exchange API integration, balance/inventory tracking, or risk management.

@@ -61,3 +61,20 @@ target_compile_options(engine_tests PRIVATE -Wall -Wextra -Wpedantic)
 set_target_properties(engine_tests PROPERTIES COMPILE_WARNING_AS_ERROR ON)
 
 add_test(NAME engine_tests COMMAND engine_tests)
+
+option(BUILD_BENCHMARKS "Build L2 hot-path benchmarks" OFF)
+if(BUILD_BENCHMARKS)
+    add_executable(benchmark_l2
+        benchmarks/benchmark_l2.cpp
+    )
+    target_include_directories(benchmark_l2 PRIVATE src)
+    if(MSVC)
+        target_compile_options(benchmark_l2 PRIVATE /W4)
+    else()
+        target_compile_options(benchmark_l2 PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+    set_target_properties(benchmark_l2 PROPERTIES COMPILE_WARNING_AS_ERROR ON)
+    target_link_libraries(benchmark_l2 PRIVATE
+        simdjson::simdjson
+    )
+endif()
