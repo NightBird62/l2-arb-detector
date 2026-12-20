@@ -43,12 +43,16 @@ namespace app {
             << "      --zero-fees           Set all exchange taker fees to 0 bps\n"
             << "      --min-spread <bps>    Minimum net spread in bps (default: "
             << defaults.min_net_spread_bps << "; negative allowed for smoke tests)\n"
-            << "      --min-notional <q>    Minimum buy notional in quote units (default: "
+            << "      --min-notional <q>    Minimum pre-fee buy notional in quote units (default: "
             << (defaults.min_notional_quote / domain::PRICE_SCALE) << ")\n"
-            << "      --max-notional <q>    Maximum buy notional in quote units (0 = uncapped, default: "
+            << "      --max-notional <q>    Maximum pre-fee buy notional in quote units (0 = uncapped, default: "
             << (defaults.max_notional_quote / domain::PRICE_SCALE) << ")\n"
-            << "      --cooldown-ms <ms>    Per-direction signal cooldown in ms (default: "
-            << (defaults.signal_cooldown_ns / 1'000'000) << ")\n";
+            << "      --cooldown-ms <ms>         Per-direction signal cooldown in ms (default: "
+            << (defaults.signal_cooldown_ns / 1'000'000) << ")\n"
+            << "      --max-symbol-stale-ms <ms> Max per-symbol book age diff in ms (0 = disabled, default: "
+            << (defaults.max_symbol_staleness_ns / 1'000'000) << ")\n"
+            << "      --max-ex-ts-skew-ms <ms>   Max exchange timestamp skew in ms; fails closed if missing (0 = disabled, default: "
+            << defaults.max_exchange_ts_skew_ms << ")\n";
     }
 
     inline void print_startup_banner(std::ostream& out, const engine::EngineConfig& config) {
@@ -65,7 +69,9 @@ namespace app {
             out << (config.max_notional_quote / domain::PRICE_SCALE);
         }
         out << " max_ex_stale_ms=" << (config.max_exchange_staleness_ns / 1'000'000)
-            << " cooldown_ms=" << (config.signal_cooldown_ns / 1'000'000) << '\n';
+            << " cooldown_ms=" << (config.signal_cooldown_ns / 1'000'000)
+            << " max_sym_stale_ms=" << (config.max_symbol_staleness_ns / 1'000'000)
+            << " max_ex_ts_skew_ms=" << config.max_exchange_ts_skew_ms << '\n';
     }
 
     [[nodiscard]] inline CliAction parse_cli(
@@ -92,6 +98,23 @@ namespace app {
             return parsed;
         };
 
+        auto require_bounded_int64 = [&](int& idx, std::string_view flag,
+                                         int64_t min_val, int64_t max_val)
+            -> std::optional<int64_t> {
+            const auto parsed = require_int64(idx, flag);
+            if (!parsed) return std::nullopt;
+            if (*parsed < min_val || *parsed > max_val) {
+                err << "[cli] " << flag << " out of range ["
+                    << min_val << ", " << max_val << "]\n";
+                return std::nullopt;
+            }
+            return parsed;
+        };
+
+        constexpr int64_t max_quote =
+            std::numeric_limits<int64_t>::max() / domain::PRICE_SCALE;
+        constexpr int64_t max_ms = std::numeric_limits<int64_t>::max() / 1'000'000;
+
         for (int i = 1; i < argc; ++i) {
             if (argv[i] == nullptr) continue;
             const std::string_view arg(argv[i]);
@@ -104,44 +127,42 @@ namespace app {
                 continue;
             }
             if (arg == "--min-spread") {
-                const auto val = require_int64(i, arg);
+                const auto val = require_bounded_int64(
+                    i, arg,
+                    std::numeric_limits<int32_t>::min(),
+                    std::numeric_limits<int32_t>::max());
                 if (!val) return CliAction::ExitError;
                 config.min_net_spread_bps = *val;
                 continue;
             }
             if (arg == "--min-notional") {
-                const auto val = require_int64(i, arg);
+                const auto val = require_bounded_int64(i, arg, 0, max_quote);
                 if (!val) return CliAction::ExitError;
-                constexpr int64_t max_quote =
-                    std::numeric_limits<int64_t>::max() / domain::PRICE_SCALE;
-                if (*val < 0 || *val > max_quote) {
-                    err << "[cli] --min-notional out of range [0, " << max_quote << "]\n";
-                    return CliAction::ExitError;
-                }
                 config.min_notional_quote = *val * domain::PRICE_SCALE;
                 continue;
             }
             if (arg == "--max-notional") {
-                const auto val = require_int64(i, arg);
+                const auto val = require_bounded_int64(i, arg, 0, max_quote);
                 if (!val) return CliAction::ExitError;
-                constexpr int64_t max_quote =
-                    std::numeric_limits<int64_t>::max() / domain::PRICE_SCALE;
-                if (*val < 0 || *val > max_quote) {
-                    err << "[cli] --max-notional out of range [0, " << max_quote << "]\n";
-                    return CliAction::ExitError;
-                }
                 config.max_notional_quote = *val * domain::PRICE_SCALE;
                 continue;
             }
             if (arg == "--cooldown-ms") {
-                const auto val = require_int64(i, arg);
+                const auto val = require_bounded_int64(i, arg, 0, max_ms);
                 if (!val) return CliAction::ExitError;
-                constexpr int64_t max_ms = std::numeric_limits<int64_t>::max() / 1'000'000;
-                if (*val < 0 || *val > max_ms) {
-                    err << "[cli] --cooldown-ms out of range [0, " << max_ms << "]\n";
-                    return CliAction::ExitError;
-                }
                 config.signal_cooldown_ns = *val * 1'000'000;
+                continue;
+            }
+            if (arg == "--max-symbol-stale-ms") {
+                const auto val = require_bounded_int64(i, arg, 0, max_ms);
+                if (!val) return CliAction::ExitError;
+                config.max_symbol_staleness_ns = *val * 1'000'000;
+                continue;
+            }
+            if (arg == "--max-ex-ts-skew-ms") {
+                const auto val = require_bounded_int64(i, arg, 0, max_ms);
+                if (!val) return CliAction::ExitError;
+                config.max_exchange_ts_skew_ms = *val;
                 continue;
             }
             err << "[cli] unknown option: '" << arg << "' (use --help for usage)\n";

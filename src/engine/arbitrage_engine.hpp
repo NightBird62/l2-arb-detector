@@ -10,9 +10,19 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <memory>
+#include <span>
 
 namespace engine {
+
+    namespace detail {
+
+        [[nodiscard]] constexpr int64_t abs_diff(int64_t a, int64_t b) noexcept {
+            return (a >= b) ? (a - b) : (b - a);
+        }
+
+    } // namespace detail
 
     // Stateful, zero-allocation (post-construction) cross-exchange arbitrage engine.
     // Maintains the latest top-of-book depth snapshot per (symbol, exchange) in a
@@ -42,34 +52,74 @@ namespace engine {
         ~ArbitrageEngine() = default;
 
         void on_tick(const domain::OrderBookTick& tick) noexcept {
-            const auto ex_idx = static_cast<std::size_t>(tick.exchange);
-            const auto sym_idx = static_cast<std::size_t>(tick.symbol);
+            if (tick.bid_count > domain::BOOK_DEPTH || tick.ask_count > domain::BOOK_DEPTH) {
+                invalidate_symbol(tick.exchange, tick.symbol);
+                return;
+            }
+            on_tick(domain::OrderBookView{
+                tick.exchange,
+                tick.symbol,
+                tick.local_recv_ts_ns,
+                tick.exchange_ts_ms,
+                std::span<const domain::PriceLevel>{tick.bids.data(), tick.bid_count},
+                std::span<const domain::PriceLevel>{tick.asks.data(), tick.ask_count}
+            });
+        }
+
+        void on_tick(const domain::OrderBookView& view) noexcept {
+            const auto ex_idx = static_cast<std::size_t>(view.exchange);
+            const auto sym_idx = static_cast<std::size_t>(view.symbol);
             if (ex_idx >= domain::EXCHANGE_COUNT || sym_idx >= domain::SYMBOL_COUNT) {
                 return;
             }
 
             BookSlot& slot = (*books_)[sym_idx][ex_idx];
 
-            // Fail-closed sanity checks: invalidate slot if tick is malformed or crossed
-            if (tick.bid_count < 1 || tick.bid_count > domain::BOOK_DEPTH ||
-                tick.ask_count < 1 || tick.ask_count > domain::BOOK_DEPTH ||
-                tick.local_recv_ts_ns <= 0 ||
-                tick.bids[0].price <= 0 || tick.asks[0].price <= 0 ||
-                tick.bids[0].qty <= 0 || tick.asks[0].qty <= 0 ||
-                tick.bids[0].price >= tick.asks[0].price) {
+            // Fail-closed sanity checks: invalidate slot if tick is malformed, crossed, or unsorted
+            const std::size_t bid_n = view.bids.size();
+            const std::size_t ask_n = view.asks.size();
+            if (bid_n < 1 || bid_n > domain::BOOK_DEPTH ||
+                ask_n < 1 || ask_n > domain::BOOK_DEPTH ||
+                view.local_recv_ts_ns <= 0 ||
+                view.bids[0].price <= 0 || view.asks[0].price <= 0 ||
+                view.bids[0].qty <= 0 || view.asks[0].qty <= 0 ||
+                view.bids[0].price >= view.asks[0].price) {
                 slot.valid = false;
                 return;
             }
+            for (std::size_t i = 1; i < bid_n; ++i) {
+                if (view.bids[i].price <= 0 || view.bids[i].qty <= 0 ||
+                    view.bids[i].price >= view.bids[i - 1].price) {
+                    slot.valid = false;
+                    return;
+                }
+            }
+            for (std::size_t i = 1; i < ask_n; ++i) {
+                if (view.asks[i].price <= 0 || view.asks[i].qty <= 0 ||
+                    view.asks[i].price <= view.asks[i - 1].price) {
+                    slot.valid = false;
+                    return;
+                }
+            }
 
             // Monotonic timestamp guard: ignore out-of-order ticks without corrupting state
-            if (slot.valid && tick.local_recv_ts_ns < slot.tick.local_recv_ts_ns) {
+            if (slot.valid && view.local_recv_ts_ns < slot.tick.local_recv_ts_ns) {
                 return;
             }
 
-            slot.tick = tick;
+            slot.tick.exchange         = view.exchange;
+            slot.tick.symbol           = view.symbol;
+            slot.tick.bid_count        = static_cast<uint8_t>(bid_n);
+            slot.tick.ask_count        = static_cast<uint8_t>(ask_n);
+            slot.tick.local_recv_ts_ns = view.local_recv_ts_ns;
+            slot.tick.exchange_ts_ms   = view.exchange_ts_ms;
+            std::memcpy(slot.tick.bids.data(), view.bids.data(),
+                        bid_n * sizeof(domain::PriceLevel));
+            std::memcpy(slot.tick.asks.data(), view.asks.data(),
+                        ask_n * sizeof(domain::PriceLevel));
             slot.valid = true;
             last_exchange_ts_ns_[ex_idx] =
-                std::max(last_exchange_ts_ns_[ex_idx], tick.local_recv_ts_ns);
+                std::max(last_exchange_ts_ns_[ex_idx], view.local_recv_ts_ns);
 
             for (std::size_t other_ex_idx = 0; other_ex_idx < domain::EXCHANGE_COUNT; ++other_ex_idx) {
                 if (other_ex_idx == ex_idx) continue;
@@ -77,56 +127,64 @@ namespace engine {
                 const BookSlot& other_slot = (*books_)[sym_idx][other_ex_idx];
                 if (!other_slot.valid) continue;
 
-                // Exchange-level liveness gate (allows quiet symbols to remain tradable while peer feed is live)
+                // Exchange-level liveness gate (symmetric to handle out-of-order cross-exchange arrival)
                 const int64_t peer_ex_ts = last_exchange_ts_ns_[other_ex_idx];
                 if (peer_ex_ts <= 0) continue;
+                const int64_t ex_staleness_ns =
+                    detail::abs_diff(view.local_recv_ts_ns, peer_ex_ts);
                 if (config_.max_exchange_staleness_ns > 0 &&
-                    tick.local_recv_ts_ns > peer_ex_ts &&
-                    (tick.local_recv_ts_ns - peer_ex_ts) > config_.max_exchange_staleness_ns) {
+                    ex_staleness_ns > config_.max_exchange_staleness_ns) {
                     continue;
                 }
 
                 // Diagnostic book staleness & optional per-symbol cap (symmetric for multi-threaded feeds)
                 const int64_t book_staleness_ns =
-                    (tick.local_recv_ts_ns >= other_slot.tick.local_recv_ts_ns)
-                        ? (tick.local_recv_ts_ns - other_slot.tick.local_recv_ts_ns)
-                        : (other_slot.tick.local_recv_ts_ns - tick.local_recv_ts_ns);
+                    detail::abs_diff(view.local_recv_ts_ns, other_slot.tick.local_recv_ts_ns);
                 if (config_.max_symbol_staleness_ns > 0 &&
                     book_staleness_ns > config_.max_symbol_staleness_ns) {
                     continue;
                 }
 
-                // Diagnostic exchange timestamp diff & optional skew cap
+                // Diagnostic exchange timestamp diff & fail-closed skew guard
                 int64_t exchange_ts_diff_ms = 0;
-                if (tick.exchange_ts_ms > 0 && other_slot.tick.exchange_ts_ms > 0) {
+                const bool has_both_ex_ts =
+                    (view.exchange_ts_ms > 0 && other_slot.tick.exchange_ts_ms > 0);
+                if (has_both_ex_ts) {
                     exchange_ts_diff_ms =
-                        (tick.exchange_ts_ms >= other_slot.tick.exchange_ts_ms)
-                            ? (tick.exchange_ts_ms - other_slot.tick.exchange_ts_ms)
-                            : (other_slot.tick.exchange_ts_ms - tick.exchange_ts_ms);
+                        detail::abs_diff(view.exchange_ts_ms, other_slot.tick.exchange_ts_ms);
                 }
                 if (config_.max_exchange_ts_skew_ms > 0 &&
-                    exchange_ts_diff_ms > config_.max_exchange_ts_skew_ms) {
+                    (!has_both_ex_ts || exchange_ts_diff_ms > config_.max_exchange_ts_skew_ms)) {
                     continue;
                 }
 
-                // Direction 1: buy on tick.exchange, sell on other_ex
+                // Direction 1: buy on view.exchange, sell on other_ex
                 if (const auto sig = evaluate_pair(
-                        tick, other_slot.tick,
+                        slot.tick, other_slot.tick,
                         fee_rates_[ex_idx], fee_rates_[other_ex_idx],
-                        config_, tick.local_recv_ts_ns,
+                        config_, view.local_recv_ts_ns,
                         book_staleness_ns, exchange_ts_diff_ms)) {
                     maybe_emit(*sig, sym_idx, ex_idx, other_ex_idx);
                 }
 
-                // Direction 2: buy on other_ex, sell on tick.exchange
+                // Direction 2: buy on other_ex, sell on view.exchange
                 if (const auto sig = evaluate_pair(
-                        other_slot.tick, tick,
+                        other_slot.tick, slot.tick,
                         fee_rates_[other_ex_idx], fee_rates_[ex_idx],
-                        config_, tick.local_recv_ts_ns,
+                        config_, view.local_recv_ts_ns,
                         book_staleness_ns, exchange_ts_diff_ms)) {
                     maybe_emit(*sig, sym_idx, other_ex_idx, ex_idx);
                 }
             }
+        }
+
+        void on_exchange_activity(domain::ExchangeID ex, int64_t local_recv_ts_ns) noexcept {
+            const auto ex_idx = static_cast<std::size_t>(ex);
+            if (ex_idx >= domain::EXCHANGE_COUNT || local_recv_ts_ns <= 0) {
+                return;
+            }
+            last_exchange_ts_ns_[ex_idx] =
+                std::max(last_exchange_ts_ns_[ex_idx], local_recv_ts_ns);
         }
 
         void invalidate_symbol(domain::ExchangeID ex, domain::SymbolID sym) noexcept {
@@ -202,7 +260,7 @@ namespace engine {
             if (!should_emit(sig, cd)) return;
             if (!sink_.on_signal(sig)) return;
             cd.has_emitted = true;
-            cd.last_emit_ts_ns = sig.detected_ts_ns;
+            cd.last_emit_ts_ns = std::max(cd.last_emit_ts_ns, sig.detected_ts_ns);
             cd.last_net_spread_bps = sig.net_spread_bps;
         }
 

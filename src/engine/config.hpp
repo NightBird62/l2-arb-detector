@@ -20,7 +20,7 @@ namespace engine {
         std::array<int64_t, domain::EXCHANGE_COUNT> taker_fee_bps = default_taker_fee_bps();
         int64_t min_net_spread_bps{5};
         int64_t min_notional_quote{10 * domain::PRICE_SCALE}; // dust / exchange min-notional filter
-        int64_t max_notional_quote{0};                        // 0 = uncapped; > 0 caps effective buy notional
+        int64_t max_notional_quote{0};                        // 0 = uncapped; > 0 caps raw pre-fee buy notional (same basis as min_notional_quote)
         int64_t min_profit_quote{1};                          // at least 1 quote tick > 0
         int64_t max_exchange_staleness_ns{2'000'000'000};     // primary exchange-level liveness window
         int64_t max_symbol_staleness_ns{0};                   // 0 = disabled; optional loose per-symbol cap

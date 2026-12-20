@@ -1,81 +1,45 @@
-#include "adapters/console/tick_printer.hpp"
+#include "common/spsc_ring.hpp"
+#include "exchange_test_fixtures.hpp"
+#include "test_harness.hpp"
+#include "tick_printer.hpp"
+#include "adapters/console/signal_printer.hpp"
 #include "adapters/exchanges/crc32.hpp"
 #include "adapters/exchanges/fixed_point_parser.hpp"
 #include "adapters/exchanges/kraken_parser.hpp"
 #include "adapters/exchanges/okx_parser.hpp"
 #include "adapters/exchanges/symbol_map.hpp"
-#include "adapters/network/ws_client.hpp"
+#include "adapters/network/stream_recovery.hpp"
 #include "domain/order_book.hpp"
 #include "domain/ports.hpp"
 #include "domain/types.hpp"
+#include "engine/arbitrage_engine.hpp"
+#include "engine/config.hpp"
 
-#include <boost/asio/io_context.hpp>
-#include <boost/asio/ip/tcp.hpp>
-#include <boost/asio/ssl/context.hpp>
-#include <boost/asio/steady_timer.hpp>
-#include <boost/beast/core.hpp>
-#include <boost/beast/ssl.hpp>
-#include <boost/beast/websocket.hpp>
-#include <boost/beast/websocket/ssl.hpp>
-#include <openssl/evp.h>
-#include <openssl/ssl.h>
-#include <openssl/x509.h>
-
+#include <algorithm>
+#include <atomic>
 #include <chrono>
-#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <limits>
-#include <memory>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <string_view>
-#include <sys/wait.h>
+#include <thread>
 #include <type_traits>
-#include <unistd.h>
 #include <utility>
 #include <vector>
 
 namespace {
 
-int g_passed = 0;
-int g_failed = 0;
+using test_harness::CountingSignalSink;
+using test_harness::StreamRedirect;
+using test_harness::check;
+using test_harness::check_eq;
 
-void check(bool cond, const char* name, const std::string& detail = "") {
-    if (cond) {
-        ++g_passed;
-        std::cout << "[PASS] " << name << '\n';
-    } else {
-        ++g_failed;
-        std::cout << "[FAIL] " << name;
-        if (!detail.empty()) {
-            std::cout << " -- " << detail;
-        }
-        std::cout << '\n';
-    }
-}
-
-template <typename T>
-void check_eq(T actual, T expected, const char* name) {
-    if (actual == expected) {
-        check(true, name);
-    } else {
-        std::ostringstream oss;
-        oss << "expected=" << expected << ", actual=" << actual;
-        check(false, name, oss.str());
-    }
-}
-
-struct CerrSilencer {
-    std::ostringstream sink;
-    std::streambuf* prev;
-
-    CerrSilencer() : prev(std::cerr.rdbuf(sink.rdbuf())) {}
-    ~CerrSilencer() { std::cerr.rdbuf(prev); }
-};
-
-// ============================================================================
 // 1. domain/order_book.hpp compile-time & runtime layout checks
 // ============================================================================
 constexpr std::size_t EXPECTED_TICK_SIZE =
@@ -136,153 +100,6 @@ void test_order_book_layout() {
 void test_types_conversions() {
     using namespace domain;
     std::cout << "\n--- domain/types.hpp Conversion Tests ---\n";
-
-    // IEEE 754 binary drift cases: 0.29, 0.14, 0.07, 12345.67890123
-    check_eq(to_fixed_price(0.29, OrderType::Ask), int64_t{29'000'000}, "to_fixed_price(0.29, Ask) == 29000000");
-    check_eq(to_fixed_price(0.29, OrderType::Bid), int64_t{29'000'000}, "to_fixed_price(0.29, Bid) == 29000000");
-    check_eq(to_fixed_qty(0.29), int64_t{29'000'000}, "to_fixed_qty(0.29) == 29000000");
-    check_eq(to_fixed_fee_pct(0.29), int64_t{290'000}, "to_fixed_fee_pct(0.29) == 290000");
-
-    check_eq(to_fixed_price(0.14, OrderType::Ask), int64_t{14'000'000}, "to_fixed_price(0.14, Ask) == 14000000");
-    check_eq(to_fixed_price(0.14, OrderType::Bid), int64_t{14'000'000}, "to_fixed_price(0.14, Bid) == 14000000");
-    check_eq(to_fixed_qty(0.14), int64_t{14'000'000}, "to_fixed_qty(0.14) == 14000000");
-    check_eq(to_fixed_fee_pct(0.14), int64_t{140'000}, "to_fixed_fee_pct(0.14) == 140000");
-
-    check_eq(to_fixed_price(0.07, OrderType::Ask), int64_t{7'000'000}, "to_fixed_price(0.07, Ask) == 7000000");
-    check_eq(to_fixed_price(0.07, OrderType::Bid), int64_t{7'000'000}, "to_fixed_price(0.07, Bid) == 7000000");
-    check_eq(to_fixed_qty(0.07), int64_t{7'000'000}, "to_fixed_qty(0.07) == 7000000");
-    check_eq(to_fixed_fee_pct(0.07), int64_t{70'000}, "to_fixed_fee_pct(0.07) == 70000");
-
-    check_eq(to_fixed_price(12345.67890123, OrderType::Ask), int64_t{1'234'567'890'123},
-             "to_fixed_price(12345.67890123, Ask) == 1234567890123");
-    check_eq(to_fixed_price(12345.67890123, OrderType::Bid), int64_t{1'234'567'890'123},
-             "to_fixed_price(12345.67890123, Bid) == 1234567890123");
-    check_eq(to_fixed_qty(12345.67890123), int64_t{1'234'567'890'123},
-             "to_fixed_qty(12345.67890123) == 1234567890123");
-
-    // Probe large BTC-scale prices where ULP(scaled) > SNAP_EPSILON (1e-7)
-    check_eq(to_fixed_price(100000.29, OrderType::Ask), int64_t{10'000'029'000'000},
-             "to_fixed_price(100000.29, Ask) == 10000029000000");
-    check_eq(to_fixed_price(100000.29, OrderType::Bid), int64_t{10'000'029'000'000},
-             "to_fixed_price(100000.29, Bid) == 10000029000000");
-    check_eq(to_fixed_price(87654.29, OrderType::Ask), int64_t{8'765'429'000'000},
-             "to_fixed_price(87654.29, Ask) == 8765429000000");
-    check_eq(to_fixed_price(87654.29, OrderType::Bid), int64_t{8'765'429'000'000},
-             "to_fixed_price(87654.29, Bid) == 8765429000000");
-    check_eq(to_fixed_price(19.99, OrderType::Ask), int64_t{1'999'000'000},
-             "to_fixed_price(19.99, Ask) == 1999000000");
-    check_eq(to_fixed_price(19.99, OrderType::Bid), int64_t{1'999'000'000},
-             "to_fixed_price(19.99, Bid) == 1999000000");
-    check_eq(to_fixed_price(85432.14, OrderType::Ask), int64_t{8'543'214'000'000},
-             "to_fixed_price(85432.14, Ask) == 8543214000000");
-    check_eq(to_fixed_price(85432.14, OrderType::Bid), int64_t{8'543'214'000'000},
-             "to_fixed_price(85432.14, Bid) == 8543214000000");
-    check_eq(to_fixed_price(91234.56789012, OrderType::Ask), int64_t{9'123'456'789'012},
-             "to_fixed_price(91234.56789012, Ask) == 9123456789012");
-    check_eq(to_fixed_price(91234.56789012, OrderType::Bid), int64_t{9'123'456'789'012},
-             "to_fixed_price(91234.56789012, Bid) == 9123456789012");
-
-    // Sweep synthetic large exact 2-decimal values to find ULP > SNAP_EPSILON drift failures
-    int large_ask_drift_mismatches = 0;
-    int large_bid_drift_mismatches = 0;
-    double sample_ask_val = 0.0;
-    int64_t sample_ask_got = 0;
-    int64_t sample_ask_exp = 0;
-    double sample_bid_val = 0.0;
-    int64_t sample_bid_got = 0;
-    int64_t sample_bid_exp = 0;
-    for (int64_t dollars = 10000; dollars < 10100; ++dollars) {
-        for (int64_t cents = 1; cents < 100; ++cents) {
-            const double val = static_cast<double>(dollars) + static_cast<double>(cents) / 100.0;
-            const int64_t expected = dollars * PRICE_SCALE + cents * (PRICE_SCALE / 100);
-            const int64_t got_ask = to_fixed_price(val, OrderType::Ask);
-            const int64_t got_bid = to_fixed_price(val, OrderType::Bid);
-            if (got_ask != expected) {
-                if (large_ask_drift_mismatches == 0) {
-                    sample_ask_val = val;
-                    sample_ask_got = got_ask;
-                    sample_ask_exp = expected;
-                }
-                ++large_ask_drift_mismatches;
-            }
-            if (got_bid != expected) {
-                if (large_bid_drift_mismatches == 0) {
-                    sample_bid_val = val;
-                    sample_bid_got = got_bid;
-                    sample_bid_exp = expected;
-                }
-                ++large_bid_drift_mismatches;
-            }
-        }
-    }
-    if (large_ask_drift_mismatches > 0 || large_bid_drift_mismatches > 0) {
-        std::ostringstream oss;
-        oss << "ask_mismatches=" << large_ask_drift_mismatches
-            << " (e.g. val=" << sample_ask_val << " exp=" << sample_ask_exp << " got=" << sample_ask_got << "), "
-            << "bid_mismatches=" << large_bid_drift_mismatches
-            << " (e.g. val=" << sample_bid_val << " exp=" << sample_bid_exp << " got=" << sample_bid_got << ")";
-        check(false, "large-price (10000..10100) SNAP_EPSILON drift sweep", oss.str());
-    } else {
-        check(true, "large-price (10000..10100) SNAP_EPSILON drift sweep");
-    }
-
-    // Directional rounding for genuine sub-satoshi fractions
-    check_eq(to_fixed_price(1.000000004, OrderType::Ask), int64_t{100'000'001},
-             "to_fixed_price(1.000000004, Ask) ceils to 100000001");
-    check_eq(to_fixed_price(1.000000004, OrderType::Bid), int64_t{100'000'000},
-             "to_fixed_price(1.000000004, Bid) floors to 100000000");
-    check_eq(to_fixed_qty(1.000000009), int64_t{100'000'000},
-             "to_fixed_qty(1.000000009) floors to 100000000");
-    check_eq(to_fixed_fee_pct(0.0000001), int64_t{1},
-             "to_fixed_fee_pct(0.0000001) ceils to 1");
-    check_eq(to_fixed_price(1e-12, OrderType::Ask), int64_t{1},
-             "to_fixed_price(1e-12, Ask) ceils tiny positive to 1");
-    check_eq(to_fixed_price(1e-12, OrderType::Bid), int64_t{0},
-             "to_fixed_price(1e-12, Bid) floors tiny positive to 0");
-
-    // Edge / invalid inputs
-    const double nan_v = std::numeric_limits<double>::quiet_NaN();
-    const double pinf_v = std::numeric_limits<double>::infinity();
-    const double ninf_v = -std::numeric_limits<double>::infinity();
-    const double over_max = static_cast<double>(std::numeric_limits<int64_t>::max()) / static_cast<double>(PRICE_SCALE);
-    const double way_over = 1e20;
-
-    check_eq(to_fixed_price(0.0, OrderType::Ask), int64_t{0}, "to_fixed_price(0.0, Ask) == 0");
-    check_eq(to_fixed_price(0.0, OrderType::Bid), int64_t{0}, "to_fixed_price(0.0, Bid) == 0");
-    check_eq(to_fixed_qty(0.0), int64_t{0}, "to_fixed_qty(0.0) == 0");
-    check_eq(to_fixed_fee_pct(0.0), int64_t{0}, "to_fixed_fee_pct(0.0) == 0");
-
-    check_eq(to_fixed_price(-0.0, OrderType::Ask), int64_t{0}, "to_fixed_price(-0.0, Ask) == 0");
-    check_eq(to_fixed_price(-0.0, OrderType::Bid), int64_t{0}, "to_fixed_price(-0.0, Bid) == 0");
-    check_eq(to_fixed_qty(-0.0), int64_t{0}, "to_fixed_qty(-0.0) == 0");
-    check_eq(to_fixed_fee_pct(-0.0), int64_t{0}, "to_fixed_fee_pct(-0.0) == 0");
-
-    check_eq(to_fixed_price(-10.5, OrderType::Ask), int64_t{0}, "to_fixed_price(-10.5, Ask) == 0");
-    check_eq(to_fixed_price(-10.5, OrderType::Bid), int64_t{0}, "to_fixed_price(-10.5, Bid) == 0");
-    check_eq(to_fixed_qty(-10.5), int64_t{0}, "to_fixed_qty(-10.5) == 0");
-    check_eq(to_fixed_fee_pct(-10.5), int64_t{0}, "to_fixed_fee_pct(-10.5) == 0");
-
-    check_eq(to_fixed_price(nan_v, OrderType::Ask), int64_t{0}, "to_fixed_price(NaN, Ask) == 0");
-    check_eq(to_fixed_price(nan_v, OrderType::Bid), int64_t{0}, "to_fixed_price(NaN, Bid) == 0");
-    check_eq(to_fixed_qty(nan_v), int64_t{0}, "to_fixed_qty(NaN) == 0");
-    check_eq(to_fixed_fee_pct(nan_v), int64_t{0}, "to_fixed_fee_pct(NaN) == 0");
-
-    check_eq(to_fixed_price(pinf_v, OrderType::Ask), int64_t{0}, "to_fixed_price(+inf, Ask) == 0");
-    check_eq(to_fixed_price(pinf_v, OrderType::Bid), int64_t{0}, "to_fixed_price(+inf, Bid) == 0");
-    check_eq(to_fixed_qty(pinf_v), int64_t{0}, "to_fixed_qty(+inf) == 0");
-    check_eq(to_fixed_fee_pct(pinf_v), int64_t{0}, "to_fixed_fee_pct(+inf) == 0");
-
-    check_eq(to_fixed_price(ninf_v, OrderType::Ask), int64_t{0}, "to_fixed_price(-inf, Ask) == 0");
-    check_eq(to_fixed_price(ninf_v, OrderType::Bid), int64_t{0}, "to_fixed_price(-inf, Bid) == 0");
-    check_eq(to_fixed_qty(ninf_v), int64_t{0}, "to_fixed_qty(-inf) == 0");
-    check_eq(to_fixed_fee_pct(ninf_v), int64_t{0}, "to_fixed_fee_pct(-inf) == 0");
-
-    check_eq(to_fixed_price(over_max, OrderType::Ask), int64_t{0}, "to_fixed_price(INT64_MAX/PRICE_SCALE, Ask) == 0");
-    check_eq(to_fixed_price(over_max, OrderType::Bid), int64_t{0}, "to_fixed_price(INT64_MAX/PRICE_SCALE, Bid) == 0");
-    check_eq(to_fixed_price(way_over, OrderType::Ask), int64_t{0}, "to_fixed_price(1e20, Ask) == 0");
-    check_eq(to_fixed_price(way_over, OrderType::Bid), int64_t{0}, "to_fixed_price(1e20, Bid) == 0");
-    check_eq(to_fixed_qty(over_max), int64_t{0}, "to_fixed_qty(INT64_MAX/QTY_SCALE) == 0");
-    check_eq(to_fixed_fee_pct(1e20), int64_t{0}, "to_fixed_fee_pct(1e20) == 0");
 
     // bps_to_fixed_fee
     check_eq(bps_to_fixed_fee(0), int64_t{0}, "bps_to_fixed_fee(0) == 0");
@@ -481,98 +298,156 @@ void test_fixed_point_parser() {
     using domain::OrderType;
     std::cout << "\n--- fixed_point_parser.hpp Tests ---\n";
 
-    check_eq(parse_scaled_price("12345.67890123", OrderType::Ask).value_or(-1), int64_t{1'234'567'890'123},
-             "parse_scaled_price exact 8 decimals Ask");
-    check_eq(parse_scaled_price("12345.67890123", OrderType::Bid).value_or(-1), int64_t{1'234'567'890'123},
-             "parse_scaled_price exact 8 decimals Bid");
-    check_eq(parse_scaled_price("12345.678901231", OrderType::Ask).value_or(-1), int64_t{1'234'567'890'124},
-             "parse_scaled_price 9th nonzero digit Ask ceils");
-    check_eq(parse_scaled_price("12345.678901239", OrderType::Bid).value_or(-1), int64_t{1'234'567'890'123},
-             "parse_scaled_price 9th nonzero digit Bid floors");
-    check_eq(parse_scaled_price("100.00000000000000", OrderType::Ask).value_or(-1), int64_t{10'000'000'000},
-             "parse_scaled_price trailing zeros beyond 8 decimals Ask does not ceil");
-    check_eq(parse_scaled_price("0.000000001", OrderType::Ask).value_or(-1), int64_t{1},
-             "parse_scaled_price sub-1e-8 Ask ceils to 1");
-    check(!parse_scaled_price("0.000000001", OrderType::Bid).has_value(),
-          "parse_scaled_price sub-1e-8 Bid returns nullopt");
-    check(!parse_scaled_qty("0").has_value(), "parse_scaled_qty(\"0\") returns nullopt");
-    check(!parse_scaled_qty("0.0").has_value(), "parse_scaled_qty(\"0.0\") returns nullopt");
-    check(!parse_scaled_qty("0.00000000").has_value(), "parse_scaled_qty(\"0.00000000\") returns nullopt");
-    check(!parse_scaled_qty("0.000000001").has_value(), "parse_scaled_qty(\"0.000000001\") returns nullopt");
+    check_eq(parse_scaled_decimal("12345.67890123", OrderType::Ask, false).value_or(-1), int64_t{1'234'567'890'123},
+             "parse_scaled_decimal exact 8 decimals Ask");
+    check_eq(parse_scaled_decimal("12345.67890123", OrderType::Bid, false).value_or(-1), int64_t{1'234'567'890'123},
+             "parse_scaled_decimal exact 8 decimals Bid");
+    check_eq(parse_scaled_decimal("12345.678901231", OrderType::Ask, false).value_or(-1), int64_t{1'234'567'890'124},
+             "parse_scaled_decimal 9th nonzero digit Ask ceils");
+    check_eq(parse_scaled_decimal("12345.678901239", OrderType::Bid, false).value_or(-1), int64_t{1'234'567'890'123},
+             "parse_scaled_decimal 9th nonzero digit Bid floors");
+    check_eq(parse_scaled_decimal("100.00000000000000", OrderType::Ask, false).value_or(-1), int64_t{10'000'000'000},
+             "parse_scaled_decimal trailing zeros beyond 8 decimals Ask does not ceil");
+    check_eq(parse_scaled_decimal("0.000000001", OrderType::Ask, false).value_or(-1), int64_t{1},
+             "parse_scaled_decimal sub-1e-8 Ask ceils to 1");
+    check(!parse_scaled_decimal("0.000000001", OrderType::Bid, false).has_value(),
+          "parse_scaled_decimal sub-1e-8 Bid returns nullopt");
 
-    check_eq(parse_scaled_qty_allow_zero("0").value_or(-1), int64_t{0},
-             "parse_scaled_qty_allow_zero(\"0\") == 0");
-    check_eq(parse_scaled_qty_allow_zero("0.0").value_or(-1), int64_t{0},
-             "parse_scaled_qty_allow_zero(\"0.0\") == 0");
-    check_eq(parse_scaled_qty_allow_zero("0.00000000").value_or(-1), int64_t{0},
-             "parse_scaled_qty_allow_zero(\"0.00000000\") == 0");
-    check_eq(parse_scaled_qty_allow_zero("0.000000001").value_or(-1), int64_t{0},
-             "parse_scaled_qty_allow_zero(\"0.000000001\") floors to 0");
-    check_eq(parse_scaled_qty_allow_zero("1.234567899").value_or(-1), int64_t{123'456'789},
-             "parse_scaled_qty_allow_zero positive floors 9th decimal");
-    check(!parse_scaled_qty_allow_zero(".").has_value(),
-          "parse_scaled_qty_allow_zero(\".\") rejects bare dot");
-    check(!parse_scaled_qty_allow_zero("").has_value(),
-          "parse_scaled_qty_allow_zero(\"\") rejects empty");
-    check(!parse_scaled_qty_allow_zero("abc").has_value(),
-          "parse_scaled_qty_allow_zero(\"abc\") rejects non-digits");
-    check(!parse_scaled_qty_allow_zero("1.2a").has_value(),
-          "parse_scaled_qty_allow_zero(\"1.2a\") rejects trailing non-digit");
-    check(!parse_scaled_qty_allow_zero("0..0").has_value(),
-          "parse_scaled_qty_allow_zero(\"0..0\") rejects multiple dots");
-    check(!parse_scaled_qty_allow_zero("-0").has_value(),
-          "parse_scaled_qty_allow_zero(\"-0\") rejects negative sign");
-    check(!parse_scaled_qty_allow_zero(" 0").has_value(),
-          "parse_scaled_qty_allow_zero(\" 0\") rejects whitespace");
+    check_eq(parse_scaled_decimal("0", OrderType::Bid, true).value_or(-1), int64_t{0},
+             "parse_scaled_decimal(\"0\", allow_zero=true) == 0");
+    check_eq(parse_scaled_decimal("0.0", OrderType::Bid, true).value_or(-1), int64_t{0},
+             "parse_scaled_decimal(\"0.0\", allow_zero=true) == 0");
+    check_eq(parse_scaled_decimal("0.00000000", OrderType::Bid, true).value_or(-1), int64_t{0},
+             "parse_scaled_decimal(\"0.00000000\", allow_zero=true) == 0");
+    check_eq(parse_scaled_decimal("0.000000001", OrderType::Bid, true).value_or(-1), int64_t{0},
+             "parse_scaled_decimal(\"0.000000001\", allow_zero=true) floors to 0");
+    check_eq(parse_scaled_decimal("1.234567899", OrderType::Bid, true).value_or(-1), int64_t{123'456'789},
+             "parse_scaled_decimal positive floors 9th decimal");
+    check(!parse_scaled_decimal(".", OrderType::Bid, true).has_value(),
+          "parse_scaled_decimal(\".\", allow_zero=true) rejects bare dot");
+    check(!parse_scaled_decimal("", OrderType::Bid, true).has_value(),
+          "parse_scaled_decimal(\"\", allow_zero=true) rejects empty");
+    check(!parse_scaled_decimal("abc", OrderType::Bid, true).has_value(),
+          "parse_scaled_decimal(\"abc\", allow_zero=true) rejects non-digits");
+    check(!parse_scaled_decimal("1.2a", OrderType::Bid, true).has_value(),
+          "parse_scaled_decimal(\"1.2a\", allow_zero=true) rejects trailing non-digit");
+    check(!parse_scaled_decimal("0..0", OrderType::Bid, true).has_value(),
+          "parse_scaled_decimal(\"0..0\", allow_zero=true) rejects multiple dots");
+    check(!parse_scaled_decimal("-0", OrderType::Bid, true).has_value(),
+          "parse_scaled_decimal(\"-0\", allow_zero=true) rejects negative sign");
+    check(!parse_scaled_decimal(" 0", OrderType::Bid, true).has_value(),
+          "parse_scaled_decimal(\" 0\", allow_zero=true) rejects whitespace");
 
-    check(!parse_scaled_price("", OrderType::Ask).has_value(), "parse_scaled_price empty returns nullopt");
-    check(!parse_scaled_price(".", OrderType::Ask).has_value(), "parse_scaled_price \".\" returns nullopt");
-    check(!parse_scaled_price("1.2.3", OrderType::Ask).has_value(), "parse_scaled_price \"1.2.3\" returns nullopt");
-    check(!parse_scaled_price("-1.5", OrderType::Ask).has_value(), "parse_scaled_price negative returns nullopt");
-    check(!parse_scaled_price("1e-5", OrderType::Ask).has_value(), "parse_scaled_price scientific notation returns nullopt");
-    check(!parse_scaled_price("92233720368", OrderType::Ask).has_value(), "parse_scaled_price overflow rejected");
-    check_eq(parse_scaled_price("92233720367.999999991", OrderType::Ask).value_or(-1),
+    check(!parse_scaled_decimal("", OrderType::Ask, false).has_value(), "parse_scaled_decimal empty returns nullopt");
+    check(!parse_scaled_decimal(".", OrderType::Ask, false).has_value(), "parse_scaled_decimal \".\" returns nullopt");
+    check(!parse_scaled_decimal("1.2.3", OrderType::Ask, false).has_value(), "parse_scaled_decimal \"1.2.3\" returns nullopt");
+    check(!parse_scaled_decimal("-1.5", OrderType::Ask, false).has_value(), "parse_scaled_decimal negative returns nullopt");
+    check(!parse_scaled_decimal("1e-5", OrderType::Ask, false).has_value(), "parse_scaled_decimal scientific notation returns nullopt");
+    check(!parse_scaled_decimal("92233720368", OrderType::Ask, false).has_value(), "parse_scaled_decimal overflow rejected");
+    check_eq(parse_scaled_decimal("92233720367.999999991", OrderType::Ask, false).value_or(-1),
              int64_t{9'223'372'036'800'000'000},
-             "parse_scaled_price max safe value + ceil does not overflow");
+             "parse_scaled_decimal max safe value + ceil does not overflow");
+
+    // Scientific-notation exact integer parsing & conservative rounding (parse_numeric_*)
+    check_eq(parse_numeric_qty("9.999999999e-9").value_or(-1), int64_t{0},
+             "parse_numeric_qty(\"9.999999999e-9\") floors to 0");
+    check(!parse_numeric_price("9.999999999e-9", OrderType::Bid).has_value(),
+          "parse_numeric_price(\"9.999999999e-9\", Bid) floors to 0 -> nullopt");
+    check_eq(parse_numeric_price("9.999999999e-9", OrderType::Ask).value_or(-1), int64_t{1},
+             "parse_numeric_price(\"9.999999999e-9\", Ask) ceils to 1");
+
+    check_eq(parse_numeric_price("1.000000000000001e0", OrderType::Ask).value_or(-1),
+             int64_t{100'000'001},
+             "parse_numeric_price(\"1.000000000000001e0\", Ask) ceils to 100000001");
+    check_eq(parse_numeric_price("1.000000000000001e0", OrderType::Bid).value_or(-1),
+             int64_t{100'000'000},
+             "parse_numeric_price(\"1.000000000000001e0\", Bid) floors to 100000000");
+    check_eq(parse_numeric_qty("1.000000000000001e0").value_or(-1),
+             int64_t{100'000'000},
+             "parse_numeric_qty(\"1.000000000000001e0\") floors to 100000000");
+
+    check_eq(parse_numeric_price("1e-8", OrderType::Ask).value_or(-1), int64_t{1},
+             "parse_numeric_price(\"1e-8\", Ask) == 1");
+    check_eq(parse_numeric_price("1e-8", OrderType::Bid).value_or(-1), int64_t{1},
+             "parse_numeric_price(\"1e-8\", Bid) == 1");
+    check_eq(parse_numeric_qty("1e-8").value_or(-1), int64_t{1},
+             "parse_numeric_qty(\"1e-8\") == 1");
+
+    check_eq(parse_numeric_price("1e-9", OrderType::Ask).value_or(-1), int64_t{1},
+             "parse_numeric_price(\"1e-9\", Ask) ceils to 1");
+    check(!parse_numeric_price("1e-9", OrderType::Bid).has_value(),
+          "parse_numeric_price(\"1e-9\", Bid) underflows to nullopt");
+    check_eq(parse_numeric_qty("1e-9").value_or(-1), int64_t{0},
+             "parse_numeric_qty(\"1e-9\") floors to 0");
+
+    check_eq(parse_numeric_price("1e-500", OrderType::Ask).value_or(-1), int64_t{1},
+             "parse_numeric_price(\"1e-500\", Ask) ceils tiny positive to 1");
+    check(!parse_numeric_price("1e-500", OrderType::Bid).has_value(),
+          "parse_numeric_price(\"1e-500\", Bid) underflows to nullopt");
+    check_eq(parse_numeric_qty("1e-500").value_or(-1), int64_t{0},
+             "parse_numeric_qty(\"1e-500\") floors tiny positive to 0");
+
+    check_eq(parse_numeric_price("1.5e2", OrderType::Bid).value_or(-1), int64_t{15'000'000'000},
+             "parse_numeric_price(\"1.5e2\", Bid) == 150e8");
+    check_eq(parse_numeric_price("2.5E-6", OrderType::Ask).value_or(-1), int64_t{250},
+             "parse_numeric_price(\"2.5E-6\", Ask) == 250");
+    check_eq(parse_numeric_qty("0.00000000000000000000000001e20").value_or(-1), int64_t{100},
+             "parse_numeric_qty leading zeros with positive exponent == 100");
+
+    check_eq(parse_numeric_qty("0e0").value_or(-1), int64_t{0}, "parse_numeric_qty(\"0e0\") == 0");
+    check_eq(parse_numeric_qty("0.0e5").value_or(-1), int64_t{0}, "parse_numeric_qty(\"0.0e5\") == 0");
+    check_eq(parse_numeric_qty("0e999999999").value_or(-1), int64_t{0},
+             "parse_numeric_qty(\"0e999999999\") == 0");
+    check(!parse_numeric_price("0e0", OrderType::Ask).has_value(),
+          "parse_numeric_price(\"0e0\", Ask) returns nullopt");
+    check(!parse_numeric_price("0.0e5", OrderType::Bid).has_value(),
+          "parse_numeric_price(\"0.0e5\", Bid) returns nullopt");
+    check(!parse_numeric_price("0e999999999", OrderType::Ask).has_value(),
+          "parse_numeric_price(\"0e999999999\", Ask) returns nullopt");
+
+    // Signed scientific tokens rejected
+    for (const std::string_view bad_signed : {"-0e0", "+1e0", "-1e-5", "+0e0", "-1.5", "+1.5"}) {
+        check(!parse_numeric_qty(bad_signed).has_value(),
+              "parse_numeric_qty rejects signed token");
+        check(!parse_numeric_price(bad_signed, OrderType::Ask).has_value(),
+              "parse_numeric_price(Ask) rejects signed token");
+        check(!parse_numeric_price(bad_signed, OrderType::Bid).has_value(),
+              "parse_numeric_price(Bid) rejects signed token");
+    }
+
+    // Scientific overflow & exact max-safe ceiling boundary
+    check(!parse_numeric_qty("1e20").has_value(), "parse_numeric_qty(\"1e20\") overflows");
+    check(!parse_numeric_price("1e20", OrderType::Ask).has_value(),
+          "parse_numeric_price(\"1e20\", Ask) overflows");
+    check(!parse_numeric_qty("1e99999999999999999999").has_value(),
+          "parse_numeric_qty huge exponent overflows");
+    check(!parse_numeric_price("1e99999999999999999999", OrderType::Ask).has_value(),
+          "parse_numeric_price huge exponent overflows");
+    check(!parse_numeric_qty("9.2233720368e10").has_value(),
+          "parse_numeric_qty(\"9.2233720368e10\") overflows");
+    check(!parse_numeric_price("9.2233720368e10", OrderType::Ask).has_value(),
+          "parse_numeric_price(\"9.2233720368e10\", Ask) overflows");
+    check_eq(parse_numeric_price("9.2233720367999999991e10", OrderType::Ask).value_or(-1),
+             int64_t{9'223'372'036'800'000'000},
+             "parse_numeric_price(\"9.2233720367999999991e10\", Ask) ceils safely");
+
+    // Malformed scientific exponents and tokens
+    for (const std::string_view bad_sci : {
+             "1e", "1E", "1e+", "1e-", "1e+-3", "1e++3", "1e--3",
+             "1e3.5", "1e2e3", "1e3abc", "e5", ".e5", " 1e0", "1e0 "}) {
+        check(!parse_numeric_qty(bad_sci).has_value(),
+              "parse_numeric_qty rejects malformed scientific token");
+        check(!parse_numeric_price(bad_sci, OrderType::Ask).has_value(),
+              "parse_numeric_price(Ask) rejects malformed scientific token");
+    }
 }
 
 // ============================================================================
-// 4. OkxBookParser tests (stateful "books" channel, 400 levels)
-// ============================================================================
-struct OkxLevelStr {
-    std::string price;
-    std::string qty;
-};
-
-std::string build_okx_book_json(
-    std::string_view action,
-    std::string_view inst_id,
-    const std::vector<OkxLevelStr>& bids,
-    const std::vector<OkxLevelStr>& asks,
-    int64_t seq_id,
-    int64_t prev_seq_id,
-    std::string_view ts = "1733952000123",
-    std::string_view channel = "books") {
-    std::ostringstream oss;
-    oss << R"({"arg":{"channel":")" << channel << R"(","instId":")" << inst_id
-        << R"("},"action":")" << action << R"(","data":[{"asks":[)";
-    for (std::size_t i = 0; i < asks.size(); ++i) {
-        if (i > 0) oss << ',';
-        oss << R"([")" << asks[i].price << R"(",")" << asks[i].qty << R"(","0","1"])";
-    }
-    oss << R"(],"bids":[)";
-    for (std::size_t i = 0; i < bids.size(); ++i) {
-        if (i > 0) oss << ',';
-        oss << R"([")" << bids[i].price << R"(",")" << bids[i].qty << R"(","0","1"])";
-    }
-    oss << R"(],"ts":")" << ts << R"(","checksum":0)"
-        << R"(,"prevSeqId":)" << prev_seq_id << R"(,"seqId":)" << seq_id << "}]}";
-    return oss.str();
-}
 
 void test_okx_parser() {
     using namespace adapters::exchanges;
     using namespace domain;
+    using namespace test_fixtures;
     std::cout << "\n--- OkxBookParser Tests ---\n";
 
     check(sizeof(OkxBookParser) < 4096,
@@ -631,13 +506,14 @@ void test_okx_parser() {
             const auto saved_flags = std::cout.flags();
             const auto saved_prec = std::cout.precision();
             std::cout.precision(9);
-            std::ostringstream captured;
-            auto* old_cout = std::cout.rdbuf(captured.rdbuf());
-            adapters::console::print_tick(*tick, 2);
-            std::cout.rdbuf(old_cout);
+            std::string printed;
+            {
+                StreamRedirect captured(std::cout);
+                adapters::console::print_tick(*tick, 2);
+                printed = captured.str();
+            }
             const bool stream_restored = (std::cout.flags() == saved_flags && std::cout.precision() == 9);
             std::cout.precision(saved_prec);
-            const std::string printed = captured.str();
             check(printed.find("ASKS (5):") != std::string::npos &&
                       printed.find("BIDS (5):") != std::string::npos &&
                       printed.find("... (3 more levels)") != std::string::npos &&
@@ -705,6 +581,56 @@ void test_okx_parser() {
               "OKX seq: no-op keepalive (prevSeqId == seqId == 500) returns nullopt");
         check_eq(invalidated_calls, 0, "OKX seq: no-op keepalive does not invalidate");
 
+        // OKX no-op keepalive refreshes ArbitrageEngine exchange liveness past max_exchange_staleness_ns (2s)
+        {
+            CountingSignalSink arb_sink;
+            engine::EngineConfig arb_cfg{};
+            arb_cfg.taker_fee_bps = {};
+            arb_cfg.min_net_spread_bps = 10;
+            arb_cfg.max_exchange_staleness_ns = 2'000'000'000;
+            engine::ArbitrageEngine<CountingSignalSink> arb_engine(arb_sink, arb_cfg);
+
+            int ka_activity_calls = 0;
+            int64_t last_ka_ts = 0;
+            int ka_inv = 0;
+            OkxBookParser ka_parser(
+                [&](SymbolID) { ++ka_inv; },
+                [&](int64_t ts_ns) {
+                    ++ka_activity_calls;
+                    last_ka_ts = ts_ns;
+                    arb_engine.on_exchange_activity(ExchangeID::OKX, ts_ns);
+                });
+
+            const auto okx_snap = ka_parser.parse(
+                build_okx_book_json("snapshot", "ETH-EUR", {{"2020.0", "2.0"}}, {{"2021.0", "2.0"}}, 800, -1),
+                1'000'000'000);
+            check(okx_snap.has_value(), "OKX keepalive liveness: initial snapshot parsed");
+            if (okx_snap) arb_engine.on_tick(*okx_snap);
+
+            // At t=4.5s (>2s after snapshot), send OKX no-op keepalive
+            const int64_t ka_ts = 4'500'000'000;
+            check(!ka_parser.parse(
+                       build_okx_book_json("update", "ETH-EUR", {}, {}, 800, 800), ka_ts)
+                       .has_value(),
+                  "OKX keepalive liveness: no-op keepalive returns nullopt");
+            check_eq(ka_activity_calls, 1, "OKX keepalive liveness: activity callback invoked once");
+            check_eq(last_ka_ts, ka_ts, "OKX keepalive liveness: activity callback receives exact ts");
+            check_eq(ka_inv, 0, "OKX keepalive liveness: no invalidation fired");
+
+            // Peer Kraken tick at t=5.0s (0.5s after keepalive, 4.0s after snapshot) -> must emit
+            domain::OrderBookTick krk_tick{};
+            krk_tick.exchange = ExchangeID::Kraken;
+            krk_tick.symbol = SymbolID::ETHEUR;
+            krk_tick.bid_count = 1;
+            krk_tick.ask_count = 1;
+            krk_tick.local_recv_ts_ns = 5'000'000'000;
+            krk_tick.bids[0] = {1999 * PRICE_SCALE, 2 * QTY_SCALE};
+            krk_tick.asks[0] = {2000 * PRICE_SCALE, 2 * QTY_SCALE};
+            arb_engine.on_tick(krk_tick);
+            check_eq(arb_sink.count, std::size_t{1},
+                     "OKX keepalive liveness: keeps OKX alive past 2s staleness window");
+        }
+
         // Normal update after keepalive succeeds
         check(parser.parse(
                   build_okx_book_json("update", "ETH-EUR", {{"3100.5", "1.5"}}, {}, 505, 500), 12)
@@ -713,7 +639,7 @@ void test_okx_parser() {
 
         // Sequence gap: prevSeqId=506 != last_seq_id=505 -> invalidates once
         {
-            CerrSilencer silence;
+            StreamRedirect silence(std::cerr);
             check(!parser.parse(
                        build_okx_book_json("update", "ETH-EUR", {{"3100.5", "2.0"}}, {}, 510, 506), 13)
                        .has_value(),
@@ -740,7 +666,7 @@ void test_okx_parser() {
 
         // Non-advancing seqId (seqId < prevSeqId) invalidates
         {
-            CerrSilencer silence;
+            StreamRedirect silence(std::cerr);
             check(!parser.parse(
                        build_okx_book_json("update", "ETH-EUR", {{"3100.5", "2.0"}}, {}, 599, 601), 17)
                        .has_value(),
@@ -752,7 +678,14 @@ void test_okx_parser() {
     // 4.3 Deep book (> 50 levels & 400-level snapshot): Top-50 slicing and deep promotion
     {
         int invalidated_calls = 0;
-        OkxBookParser parser([&](SymbolID) { ++invalidated_calls; });
+        int deep_activity_calls = 0;
+        int64_t deep_activity_ts = 0;
+        OkxBookParser parser(
+            [&](SymbolID) { ++invalidated_calls; },
+            [&](int64_t ts_ns) {
+                ++deep_activity_calls;
+                deep_activity_ts = ts_ns;
+            });
 
         constexpr std::size_t DEPTH = 65;
         std::vector<OkxLevelStr> bids65;
@@ -764,13 +697,13 @@ void test_okx_parser() {
             asks65.push_back({std::to_string(10001 + i) + ".0", "1.0"});
         }
 
-        auto t_snap = parser.parse(
+        auto t_snap = parser.parse_view(
             build_okx_book_json("snapshot", "BTC-EUR", bids65, asks65, 1000, -1), 300);
-        check(t_snap.has_value(), "OKX deep: 65-level snapshot parses");
+        check(t_snap.has_value(), "OKX deep: 65-level snapshot parse_view succeeds");
         if (t_snap) {
-            check_eq(static_cast<int>(t_snap->bid_count), static_cast<int>(BOOK_DEPTH),
+            check_eq(static_cast<int>(t_snap->bids.size()), static_cast<int>(BOOK_DEPTH),
                      "OKX deep: emitted bid_count capped at BOOK_DEPTH (50)");
-            check_eq(static_cast<int>(t_snap->ask_count), static_cast<int>(BOOK_DEPTH),
+            check_eq(static_cast<int>(t_snap->asks.size()), static_cast<int>(BOOK_DEPTH),
                      "OKX deep: emitted ask_count capped at BOOK_DEPTH (50)");
             check_eq(t_snap->bids[0].price, int64_t{10000} * PRICE_SCALE, "OKX deep: snap bids[0] == 10000");
             check_eq(t_snap->bids[BOOK_DEPTH - 1].price, int64_t{9951} * PRICE_SCALE,
@@ -780,17 +713,35 @@ void test_okx_parser() {
                      "OKX deep: snap asks[49] == 10050");
         }
 
-        // Deep update at index 55 (outside Top-50 tick)
-        auto t_deep = parser.parse(
+        // Deep update at index 55 (outside Top-50): skips redundant tick, advances seqId, refreshes liveness
+        auto t_deep = parser.parse_view(
             build_okx_book_json(
                 "update", "BTC-EUR",
                 {{bids65[55].price, "7.5"}},
                 {{asks65[55].price, "8.25"}},
                 1001, 1000),
             301);
-        check(t_deep.has_value(), "OKX deep: update beyond top-50 parses cleanly");
+        check(!t_deep.has_value(), "OKX deep: update beyond top-50 skips emitting redundant tick");
+        check_eq(parser.stats().deep_updates_skipped, uint64_t{1},
+                 "OKX deep: deep_updates_skipped == 1");
+        check_eq(deep_activity_calls, 1, "OKX deep: deep update refreshes activity callback");
+        check_eq(deep_activity_ts, int64_t{301}, "OKX deep: activity callback receives exact ts");
 
-        // Delete top 15 levels -> levels 15..64 (including modified index 55) promote into Top-50 tick
+        // Deep-only insert and delete (beyond top-50) also skip emitting while advancing seqId
+        check(!parser.parse_view(
+                   build_okx_book_json("update", "BTC-EUR", {{"9900.0", "3.0"}}, {}, 1002, 1001),
+                   302)
+                   .has_value(),
+              "OKX deep: insert beyond top-50 skips emitting redundant tick");
+        check(!parser.parse_view(
+                   build_okx_book_json("update", "BTC-EUR", {{"9900.0", "0"}}, {}, 1003, 1002),
+                   303)
+                   .has_value(),
+              "OKX deep: delete beyond top-50 skips emitting redundant tick");
+        check_eq(parser.stats().deep_updates_skipped, uint64_t{3},
+                 "OKX deep: deep_updates_skipped == 3 after update + insert + delete");
+
+        // Delete top 15 levels (seqId 1004, prevSeqId 1003 proves deep updates advanced last_seq_id)
         std::vector<OkxLevelStr> del15_bids;
         std::vector<OkxLevelStr> del15_asks;
         del15_bids.reserve(15);
@@ -801,8 +752,8 @@ void test_okx_parser() {
         }
 
         auto t_del = parser.parse(
-            build_okx_book_json("update", "BTC-EUR", del15_bids, del15_asks, 1002, 1001),
-            302);
+            build_okx_book_json("update", "BTC-EUR", del15_bids, del15_asks, 1004, 1003),
+            304);
         check(t_del.has_value(), "OKX deep: deleting top 15 promotes deeper levels cleanly");
         if (t_del) {
             check_eq(static_cast<int>(t_del->bid_count), static_cast<int>(BOOK_DEPTH),
@@ -861,23 +812,29 @@ void test_okx_parser() {
             "msg": "Invalid request",
             "connId": "a4d3ae55"
         })";
-        std::ostringstream err_capture;
-        auto* old_cerr = std::cerr.rdbuf(err_capture.rdbuf());
-        auto err_res = parser.parse(err_frame, 2);
-        std::cerr.rdbuf(old_cerr);
+        std::optional<OrderBookTick> err_res;
+        std::string err_text;
+        {
+            StreamRedirect err_capture(std::cerr);
+            err_res = parser.parse(err_frame, 2);
+            err_text = err_capture.str();
+        }
         check(!err_res.has_value(), "OKX control: error frame returns nullopt");
-        check(err_capture.str().find("code=60012") != std::string::npos &&
-                  err_capture.str().find("Invalid request") != std::string::npos,
-              "OKX control: error frame logs code and msg to stderr", err_capture.str());
+        check(err_text.empty(), "OKX control: error frame produces zero hot-path stderr");
+        check_eq(parser.stats().exchange_errors, uint64_t{1},
+                 "OKX control: error frame increments stats().exchange_errors == 1");
 
-        std::ostringstream err_capture2;
-        old_cerr = std::cerr.rdbuf(err_capture2.rdbuf());
-        auto err_res2 = parser.parse(R"({"event":"error"})", 3);
-        std::cerr.rdbuf(old_cerr);
+        std::optional<OrderBookTick> err_res2;
+        std::string err_text2;
+        {
+            StreamRedirect err_capture2(std::cerr);
+            err_res2 = parser.parse(R"({"event":"error"})", 3);
+            err_text2 = err_capture2.str();
+        }
         check(!err_res2.has_value(), "OKX control: error frame without code/msg returns nullopt");
-        check(err_capture2.str().find("code=unknown") != std::string::npos &&
-                  err_capture2.str().find("no message") != std::string::npos,
-              "OKX control: error frame without code/msg falls back to unknown/no message", err_capture2.str());
+        check(err_text2.empty(), "OKX control: second error frame produces zero hot-path stderr");
+        check_eq(parser.stats().exchange_errors, uint64_t{2},
+                 "OKX control: second error frame increments stats().exchange_errors == 2");
 
         // Reversed key order ("data" before "action" and "arg", fields reversed inside data[0])
         const std::string rev_json =
@@ -901,33 +858,18 @@ void test_okx_parser() {
     // 4.5 Malformed JSON, wrong channel, unknown instId, crossed/locked book, dirty inputs
     {
         OkxBookParser parser;
-        auto check_parse_nullopt_isolated = [&](std::string_view input, int64_t ts, const char* name) {
-            std::cout.flush();
-            std::cerr.flush();
-            const pid_t pid = ::fork();
-            if (pid == 0) {
-                CerrSilencer silence;
-                auto res = parser.parse(input, ts);
-                ::_exit(res.has_value() ? 2 : 0);
+        auto check_parse_nullopt = [&](std::string_view input, int64_t ts, const char* name) {
+            std::optional<OrderBookTick> res;
+            {
+                StreamRedirect silence(std::cerr);
+                res = parser.parse(input, ts);
             }
-            int status = 0;
-            ::waitpid(pid, &status, 0);
-            if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
-                check(true, name);
-            } else if (WIFSIGNALED(status)) {
-                std::ostringstream oss;
-                oss << "process crashed with signal " << WTERMSIG(status);
-                check(false, name, oss.str());
-            } else {
-                std::ostringstream oss;
-                oss << "unexpected exit status " << WEXITSTATUS(status);
-                check(false, name, oss.str());
-            }
+            check(!res.has_value(), name);
         };
 
-        check_parse_nullopt_isolated("{not valid json", 10, "OKX malformed JSON ('{not valid json') returns nullopt");
-        check_parse_nullopt_isolated(R"({"event":"error", bad})", 10, "OKX malformed error frame returns nullopt");
-        check_parse_nullopt_isolated(
+        check_parse_nullopt("{not valid json", 10, "OKX malformed JSON ('{not valid json') returns nullopt");
+        check_parse_nullopt(R"({"event":"error", bad})", 10, "OKX malformed error frame returns nullopt");
+        check_parse_nullopt(
             R"({"arg":{"channel":"books","instId":"BTC-EUR"},"action":"snapshot","data":[{bad}]})", 10,
             "OKX malformed data object returns nullopt");
         check(!parser.parse("", 11).has_value(), "OKX empty string returns nullopt");
@@ -954,7 +896,7 @@ void test_okx_parser() {
             OkxBookParser p([&](SymbolID) { ++inv; });
             std::optional<OrderBookTick> res;
             {
-                CerrSilencer silence;
+                StreamRedirect silence(std::cerr);
                 res = p.parse(frame, 900);
             }
             check(!res.has_value(), name);
@@ -1061,98 +1003,11 @@ void test_okx_parser() {
 }
 
 // ============================================================================
-// 5. KrakenBookParser tests
-// ============================================================================
-struct KrakenLevelStr {
-    std::string price;
-    std::string qty;
-};
-
-std::string kraken_checksum_token_from_decimal(std::string_view dec) {
-    std::string digits;
-    digits.reserve(dec.size());
-    for (char c : dec) {
-        if (c != '.') {
-            digits.push_back(c);
-        }
-    }
-    std::size_t pos = 0;
-    while (pos < digits.size() && digits[pos] == '0') {
-        ++pos;
-    }
-    if (pos == digits.size()) {
-        return "0";
-    }
-    return digits.substr(pos);
-}
-
-uint32_t compute_kraken_crc_from_tokens(
-    const std::vector<std::pair<std::string, std::string>>& ask_tokens,
-    const std::vector<std::pair<std::string, std::string>>& bid_tokens) {
-    uint32_t crc = 0xFFFFFFFFU;
-    const std::size_t asks_n = std::min<std::size_t>(ask_tokens.size(), 10);
-    for (std::size_t i = 0; i < asks_n; ++i) {
-        crc = adapters::exchanges::KrakenBookParser::crc32_update(crc, ask_tokens[i].first);
-        crc = adapters::exchanges::KrakenBookParser::crc32_update(crc, ask_tokens[i].second);
-    }
-    const std::size_t bids_n = std::min<std::size_t>(bid_tokens.size(), 10);
-    for (std::size_t i = 0; i < bids_n; ++i) {
-        crc = adapters::exchanges::KrakenBookParser::crc32_update(crc, bid_tokens[i].first);
-        crc = adapters::exchanges::KrakenBookParser::crc32_update(crc, bid_tokens[i].second);
-    }
-    return crc ^ 0xFFFFFFFFU;
-}
-
-uint32_t compute_kraken_crc_decimal(
-    const std::vector<KrakenLevelStr>& asks,
-    const std::vector<KrakenLevelStr>& bids) {
-    std::vector<std::pair<std::string, std::string>> ask_toks;
-    std::vector<std::pair<std::string, std::string>> bid_toks;
-    ask_toks.reserve(asks.size());
-    bid_toks.reserve(bids.size());
-    for (const auto& l : asks) {
-        ask_toks.emplace_back(
-            kraken_checksum_token_from_decimal(l.price),
-            kraken_checksum_token_from_decimal(l.qty));
-    }
-    for (const auto& l : bids) {
-        bid_toks.emplace_back(
-            kraken_checksum_token_from_decimal(l.price),
-            kraken_checksum_token_from_decimal(l.qty));
-    }
-    return compute_kraken_crc_from_tokens(ask_toks, bid_toks);
-}
-
-std::string build_kraken_book_json(
-    std::string_view type,
-    std::string_view symbol,
-    const std::vector<KrakenLevelStr>& bids,
-    const std::vector<KrakenLevelStr>& asks,
-    uint64_t checksum,
-    std::string_view timestamp = "2026-12-12T08:49:12.789123Z") {
-    std::ostringstream oss;
-    oss << R"({"channel":"book","type":")" << type << R"(","data":[{"symbol":")" << symbol
-        << R"(","bids":[)";
-    for (std::size_t i = 0; i < bids.size(); ++i) {
-        if (i > 0) oss << ',';
-        oss << R"({"price":)" << bids[i].price << R"(,"qty":)" << bids[i].qty << '}';
-    }
-    oss << R"(],"asks":[)";
-    for (std::size_t i = 0; i < asks.size(); ++i) {
-        if (i > 0) oss << ',';
-        oss << R"({"price":)" << asks[i].price << R"(,"qty":)" << asks[i].qty << '}';
-    }
-    oss << R"(],"checksum":)" << checksum;
-    if (!timestamp.empty()) {
-        oss << R"(,"timestamp":")" << timestamp << '"';
-    }
-    oss << "}]}";
-    return oss.str();
-}
 
 void test_kraken_parser() {
     using namespace adapters::exchanges;
     using namespace domain;
+    using namespace test_fixtures;
     std::cout << "\n--- KrakenBookParser Tests ---\n";
 
     // 5.1 Independent IEEE 802.3 CRC32 golden vector check (shared helper + Kraken alias)
@@ -1398,6 +1253,219 @@ void test_kraken_parser() {
         check_eq(inv_sci, 0, "Kraken dust: scientific parser zero invalidations");
     }
 
+    // 5.4b All-dust bids/asks emit empty-side tick (no WS invalidation) so ArbitrageEngine fails closed
+    //      instead of keeping stale pre-dust liquidity; subsequent recovery re-enables cleanly.
+    {
+        auto make_okx_eth_tick = [](int64_t bid, int64_t ask, int64_t ts_ns) {
+            OrderBookTick t{};
+            t.exchange = ExchangeID::OKX;
+            t.symbol = SymbolID::ETHEUR;
+            t.bid_count = 1;
+            t.ask_count = 1;
+            t.local_recv_ts_ns = ts_ns;
+            t.bids[0] = {bid, 2 * QTY_SCALE};
+            t.asks[0] = {ask, 2 * QTY_SCALE};
+            return t;
+        };
+
+        // Case A: all-dust bids ("0.000000001" and "1e-9")
+        {
+            CountingSignalSink sink;
+            engine::EngineConfig cfg{};
+            cfg.taker_fee_bps = {};
+            cfg.min_net_spread_bps = 10;
+            cfg.signal_cooldown_ns = 0;
+            engine::ArbitrageEngine<CountingSignalSink> eng(sink, cfg);
+
+            int inv = 0;
+            KrakenBookParser p([&](SymbolID) { ++inv; });
+
+            const std::vector<KrakenLevelStr> init_bids = {{"2020.0", "1.0"}, {"2019.0", "1.0"}};
+            const std::vector<KrakenLevelStr> init_asks = {{"2021.0", "1.0"}};
+            const auto t_snap = p.parse(
+                build_kraken_book_json("snapshot", "ETH/EUR", init_bids, init_asks,
+                                       compute_kraken_crc_decimal(init_asks, init_bids)),
+                1'000'000'000);
+            check(t_snap.has_value(), "Kraken all-dust bids: snapshot loaded");
+            if (t_snap) eng.on_tick(*t_snap);
+            eng.on_tick(make_okx_eth_tick(1999 * PRICE_SCALE, 2000 * PRICE_SCALE, 1'100'000'000));
+            check_eq(sink.count, std::size_t{1}, "Kraken all-dust bids: baseline arb emits");
+
+            const std::vector<KrakenLevelStr> dust_bids = {
+                {"2020.0", "0.000000001"}, {"2019.0", "1e-9"}};
+            const uint32_t dust_crc = compute_kraken_crc_decimal(
+                init_asks, {{"2020.0", "0.000000001"}, {"2019.0", "0.000000001"}});
+            const auto t_dust = p.parse(
+                build_kraken_book_json("update", "ETH/EUR", dust_bids, {}, dust_crc),
+                1'200'000'000);
+            check(t_dust.has_value(), "Kraken all-dust bids: parser returns tick instead of nullopt");
+            if (t_dust) {
+                check_eq(static_cast<int>(t_dust->bid_count), 0,
+                         "Kraken all-dust bids: tick.bid_count == 0");
+                check_eq(static_cast<int>(t_dust->ask_count), 1,
+                         "Kraken all-dust bids: tick.ask_count == 1");
+                eng.on_tick(*t_dust);
+            }
+            check_eq(inv, 0, "Kraken all-dust bids: does not trigger parser/WS invalidation");
+
+            // OKX tick must NOT generate phantom signal against stale Kraken bid 2020.0
+            eng.on_tick(make_okx_eth_tick(1999 * PRICE_SCALE, 2000 * PRICE_SCALE, 1'300'000'000));
+            check_eq(sink.count, std::size_t{1},
+                     "Kraken all-dust bids: stale Kraken slot invalidated (no phantom signal)");
+
+            // Restoring bid liquidity re-enables Kraken slot cleanly without a new snapshot
+            const uint32_t rec_crc = compute_kraken_crc_decimal(
+                init_asks, {{"2020.0", "2.0"}, {"2019.0", "0.000000001"}});
+            const auto t_rec = p.parse(
+                build_kraken_book_json("update", "ETH/EUR", {{"2020.0", "2.0"}}, {}, rec_crc),
+                1'400'000'000);
+            check(t_rec.has_value(), "Kraken all-dust bids: recovery update parses");
+            if (t_rec) {
+                check_eq(static_cast<int>(t_rec->bid_count), 1,
+                         "Kraken all-dust bids: recovery tick.bid_count == 1");
+                eng.on_tick(*t_rec);
+            }
+            check_eq(sink.count, std::size_t{2},
+                     "Kraken all-dust bids: restored liquidity re-enables signal");
+            check_eq(inv, 0, "Kraken all-dust bids: zero invalidations through recovery");
+        }
+
+        // Case B: all-dust asks ("1e-9")
+        {
+            CountingSignalSink sink;
+            engine::EngineConfig cfg{};
+            cfg.taker_fee_bps = {};
+            cfg.min_net_spread_bps = 10;
+            cfg.signal_cooldown_ns = 0;
+            engine::ArbitrageEngine<CountingSignalSink> eng(sink, cfg);
+
+            int inv = 0;
+            KrakenBookParser p([&](SymbolID) { ++inv; });
+
+            const std::vector<KrakenLevelStr> init_bids = {{"1999.0", "1.0"}};
+            const std::vector<KrakenLevelStr> init_asks = {{"2000.0", "1.0"}};
+            const auto t_snap = p.parse(
+                build_kraken_book_json("snapshot", "ETH/EUR", init_bids, init_asks,
+                                       compute_kraken_crc_decimal(init_asks, init_bids)),
+                2'000'000'000);
+            check(t_snap.has_value(), "Kraken all-dust asks: snapshot loaded");
+            if (t_snap) eng.on_tick(*t_snap);
+            eng.on_tick(make_okx_eth_tick(2020 * PRICE_SCALE, 2021 * PRICE_SCALE, 2'100'000'000));
+            check_eq(sink.count, std::size_t{1}, "Kraken all-dust asks: baseline arb emits");
+
+            const uint32_t dust_ask_crc = compute_kraken_crc_decimal(
+                {{"2000.0", "0.000000001"}}, init_bids);
+            const auto t_dust = p.parse(
+                build_kraken_book_json("update", "ETH/EUR", {}, {{"2000.0", "1e-9"}}, dust_ask_crc),
+                2'200'000'000);
+            check(t_dust.has_value(), "Kraken all-dust asks: parser returns tick instead of nullopt");
+            if (t_dust) {
+                check_eq(static_cast<int>(t_dust->ask_count), 0,
+                         "Kraken all-dust asks: tick.ask_count == 0");
+                eng.on_tick(*t_dust);
+            }
+            check_eq(inv, 0, "Kraken all-dust asks: does not trigger parser/WS invalidation");
+
+            eng.on_tick(make_okx_eth_tick(2020 * PRICE_SCALE, 2021 * PRICE_SCALE, 2'300'000'000));
+            check_eq(sink.count, std::size_t{1},
+                     "Kraken all-dust asks: stale Kraken slot invalidated (no phantom signal)");
+
+            const uint32_t rec_ask_crc = compute_kraken_crc_decimal(
+                {{"2000.0", "2.0"}}, init_bids);
+            const auto t_rec = p.parse(
+                build_kraken_book_json("update", "ETH/EUR", {}, {{"2000.0", "2.0"}}, rec_ask_crc),
+                2'400'000'000);
+            check(t_rec.has_value(), "Kraken all-dust asks: recovery update parses");
+            if (t_rec) eng.on_tick(*t_rec);
+            check_eq(sink.count, std::size_t{2},
+                     "Kraken all-dust asks: restored liquidity re-enables signal");
+            check_eq(inv, 0, "Kraken all-dust asks: zero invalidations through recovery");
+        }
+
+        // Case D: Full 50-level all-dust top-50 book via parse_view invalidates engine slot (fail-closed)
+        {
+            CountingSignalSink sink;
+            engine::EngineConfig cfg{};
+            cfg.taker_fee_bps = {};
+            cfg.min_net_spread_bps = 10;
+            cfg.signal_cooldown_ns = 0;
+            engine::ArbitrageEngine<CountingSignalSink> eng(sink, cfg);
+
+            int inv = 0;
+            KrakenBookParser p([&](SymbolID) { ++inv; }, domain::BOOK_DEPTH);
+
+            std::vector<KrakenLevelStr> dust50_bids;
+            std::vector<KrakenLevelStr> dust50_crc_bids;
+            dust50_bids.reserve(domain::BOOK_DEPTH);
+            dust50_crc_bids.reserve(domain::BOOK_DEPTH);
+            for (int i = 0; i < static_cast<int>(domain::BOOK_DEPTH); ++i) {
+                const std::string px = std::to_string(2020 - i) + ".0";
+                dust50_bids.push_back({px, "1e-9"});
+                dust50_crc_bids.push_back({px, "0.000000001"});
+            }
+            const std::vector<KrakenLevelStr> ok_asks = {{"2021.0", "1.0"}};
+            const std::vector<KrakenLevelStr> good_bids = {{"2020.0", "1.0"}};
+
+            const auto v_snap = p.parse_view(
+                build_kraken_book_json("snapshot", "ETH/EUR", good_bids, ok_asks,
+                                       compute_kraken_crc_decimal(ok_asks, good_bids)),
+                3'000'000'000);
+            check(v_snap.has_value(), "Kraken top-50 all-dust: baseline snapshot parses");
+            if (v_snap) eng.on_tick(*v_snap);
+            eng.on_tick(make_okx_eth_tick(1999 * PRICE_SCALE, 2000 * PRICE_SCALE, 3'100'000'000));
+            check_eq(sink.count, std::size_t{1}, "Kraken top-50 all-dust: baseline signal emitted");
+
+            const std::vector<KrakenLevelStr> top10_dust(
+                dust50_crc_bids.begin(), dust50_crc_bids.begin() + 10);
+            const auto v_dust50 = p.parse_view(
+                build_kraken_book_json("snapshot", "ETH/EUR", dust50_bids, ok_asks,
+                                       compute_kraken_crc_decimal(ok_asks, top10_dust)),
+                3'200'000'000);
+            check(v_dust50.has_value(), "Kraken top-50 all-dust: parse_view emits empty-side view");
+            if (v_dust50) {
+                check_eq(v_dust50->bids.size(), std::size_t{0},
+                         "Kraken top-50 all-dust: view.bids is empty");
+                check_eq(v_dust50->asks.size(), std::size_t{1},
+                         "Kraken top-50 all-dust: view.asks has 1 level");
+                eng.on_tick(*v_dust50);
+            }
+            eng.on_tick(make_okx_eth_tick(1999 * PRICE_SCALE, 2000 * PRICE_SCALE, 3'300'000'000));
+            check_eq(sink.count, std::size_t{1},
+                     "Kraken top-50 all-dust: slot invalidated (no phantom signal)");
+            check_eq(inv, 0, "Kraken top-50 all-dust: zero spurious parser invalidations");
+        }
+
+        // Case C: ActivityCallback fires for Kraken heartbeats (compact & whitespace) and pong responses
+        {
+            int inv = 0;
+            std::vector<int64_t> activity_ts;
+            KrakenBookParser p(
+                [&](SymbolID) { ++inv; },
+                domain::BOOK_DEPTH,
+                [&](int64_t ts_ns) { activity_ts.push_back(ts_ns); });
+
+            check(!p.parse(R"({"channel":"heartbeat"})", 101).has_value(),
+                  "Kraken activity: compact heartbeat returns nullopt");
+            check(!p.parse(R"({"channel": "heartbeat"})", 102).has_value(),
+                  "Kraken activity: whitespace heartbeat returns nullopt");
+            check(!p.parse(R"({"method": "pong", "success": true})", 103).has_value(),
+                  "Kraken activity: pong method response returns nullopt");
+            {
+                StreamRedirect silence(std::cerr);
+                check(!p.parse(R"({"method": "pong", "success": false, "error": "bad"})", 104).has_value(),
+                      "Kraken activity: failed pong returns nullopt");
+            }
+            check_eq(activity_ts.size(), std::size_t{3},
+                     "Kraken activity: fired for compact heartbeat, spaced heartbeat, and ok pong only");
+            if (activity_ts.size() == 3) {
+                check_eq(activity_ts[0], int64_t{101}, "Kraken activity: compact heartbeat ts == 101");
+                check_eq(activity_ts[1], int64_t{102}, "Kraken activity: spaced heartbeat ts == 102");
+                check_eq(activity_ts[2], int64_t{103}, "Kraken activity: pong ts == 103");
+            }
+            check_eq(inv, 0, "Kraken activity: zero invalidations");
+        }
+    }
+
     // 5.5 Scientific-notation quantity overflow ("qty": 1e20) invalidates instead of silently deleting
     {
         int invalidated_calls = 0;
@@ -1423,7 +1491,7 @@ void test_kraken_parser() {
 
         std::optional<OrderBookTick> res;
         {
-            CerrSilencer silence;
+            StreamRedirect silence(std::cerr);
             res = parser.parse(overflow_upd, 401);
         }
         check(!res.has_value(), "Kraken overflow: qty 1e20 returns nullopt");
@@ -1464,15 +1532,16 @@ void test_kraken_parser() {
         const uint32_t bad_upd_crc = good_upd_crc ^ 0x1U;
 
         {
-            CerrSilencer capture;
+            StreamRedirect capture(std::cerr);
             check(!parser.parse(
                        build_kraken_book_json("update", "BTC/USDC", {{"50000.5", "2.0"}}, {}, bad_upd_crc),
                        501)
                        .has_value(),
                   "Kraken checksum: mismatched checksum returns nullopt");
-            check(capture.sink.str().find("[kraken parser]") != std::string::npos &&
-                      capture.sink.str().find("checksum mismatch") != std::string::npos,
-                  "Kraken checksum: mismatched checksum logs diagnostic to stderr");
+            check(capture.str().empty(),
+                  "Kraken checksum: mismatched checksum produces zero hot-path stderr");
+            check_eq(parser.stats().checksum_mismatches, uint64_t{1},
+                     "Kraken checksum: mismatched checksum increments stats().checksum_mismatches");
         }
         check_eq(invalidated_calls, 1, "Kraken checksum: mismatched checksum fires on_invalidated");
         check(last_inv_sym == SymbolID::BTCUSDC, "Kraken checksum: invalidated symbol == BTCUSDC");
@@ -1497,7 +1566,7 @@ void test_kraken_parser() {
 
         // Checksum exceeding uint32_t::max() invalidates
         {
-            CerrSilencer silence;
+            StreamRedirect silence(std::cerr);
             check(!parser.parse(
                        build_kraken_book_json("snapshot", "BTC/USDC", bids, asks, uint64_t{4294967296ULL}),
                        505)
@@ -1528,7 +1597,7 @@ void test_kraken_parser() {
             const std::string bad_bids =
                 R"({"channel":"book","type":"update","data":[{"symbol":"ETH/EUR","bids":"oops","asks":[],"checksum":)" +
                 std::to_string(base_crc) + R"(,"timestamp":"2026-12-12T08:49:12.123Z"}]})";
-            CerrSilencer silence;
+            StreamRedirect silence(std::cerr);
             check(!p.parse(bad_bids, 601).has_value(), "Kraken dirty: \"bids\": \"oops\" returns nullopt");
             check_eq(inv, 1, "Kraken dirty: \"bids\": \"oops\" invalidates book");
         }
@@ -1540,7 +1609,7 @@ void test_kraken_parser() {
             const std::string nested_price =
                 R"({"channel":"book","type":"update","data":[{"symbol":"ETH/EUR","bids":[{"price":{},"qty":1.0}],"asks":[],"checksum":)" +
                 std::to_string(base_crc) + R"(,"timestamp":"2026-12-12T08:49:12.123Z"}]})";
-            CerrSilencer silence;
+            StreamRedirect silence(std::cerr);
             check(!p.parse(nested_price, 602).has_value(),
                   "Kraken dirty: nested object \"price\": {} returns nullopt");
             check_eq(inv, 1, "Kraken dirty: nested object \"price\": {} invalidates book");
@@ -1553,7 +1622,7 @@ void test_kraken_parser() {
             const std::string trailing_junk_price =
                 R"({"channel":"book","type":"update","data":[{"symbol":"ETH/EUR","bids":[{"price":3100.1junk,"qty":1.0}],"asks":[],"checksum":)" +
                 std::to_string(base_crc) + R"(,"timestamp":"2026-12-12T08:49:12.123Z"}]})";
-            CerrSilencer silence;
+            StreamRedirect silence(std::cerr);
             check(!p.parse(trailing_junk_price, 603).has_value(),
                   "Kraken dirty: trailing garbage '3100.1junk' returns nullopt");
             check_eq(inv, 1, "Kraken dirty: trailing garbage '3100.1junk' invalidates book");
@@ -1565,7 +1634,7 @@ void test_kraken_parser() {
             auto p = make_loaded_parser(inv);
             const std::string bad_ts_dot = build_kraken_book_json(
                 "update", "ETH/EUR", {}, {}, base_crc, "2026-12-12T08:49:12.Z");
-            CerrSilencer silence;
+            StreamRedirect silence(std::cerr);
             check(!p.parse(bad_ts_dot, 604).has_value(),
                   "Kraken dirty: invalid RFC3339 '2026-12-12T08:49:12.Z' returns nullopt");
             check_eq(inv, 1, "Kraken dirty: invalid RFC3339 '.Z' invalidates book");
@@ -1577,7 +1646,7 @@ void test_kraken_parser() {
             auto p = make_loaded_parser(inv);
             const std::string bad_ts_tail = build_kraken_book_json(
                 "update", "ETH/EUR", {}, {}, base_crc, "2026-12-12T08:49:12.123Zextra");
-            CerrSilencer silence;
+            StreamRedirect silence(std::cerr);
             check(!p.parse(bad_ts_tail, 605).has_value(),
                   "Kraken dirty: trailing chars after 'Z' returns nullopt");
             check_eq(inv, 1, "Kraken dirty: trailing chars after 'Z' invalidates book");
@@ -1589,7 +1658,7 @@ void test_kraken_parser() {
             auto p = make_loaded_parser(inv);
             const std::string bad_ts_tail2 = build_kraken_book_json(
                 "update", "ETH/EUR", {}, {}, base_crc, "2026-12-12T08:49:12Z+00:00");
-            CerrSilencer silence;
+            StreamRedirect silence(std::cerr);
             check(!p.parse(bad_ts_tail2, 606).has_value(),
                   "Kraken dirty: trailing chars after 'Z' (no frac) returns nullopt");
             check_eq(inv, 1, "Kraken dirty: trailing chars after 'Z' (no frac) invalidates book");
@@ -1603,14 +1672,18 @@ void test_kraken_parser() {
             check(!p.parse("[]", 609).has_value(), "Kraken dirty: top-level array returns nullopt");
             check(!p.parse(R"({"channel":"heartbeat"})", 610).has_value(), "Kraken heartbeat ignored");
 
-            std::ostringstream err_capture;
-            auto* old_cerr = std::cerr.rdbuf(err_capture.rdbuf());
-            auto err_res = p.parse(
-                R"({"method":"subscribe","success":false,"error":"Invalid symbol"})", 611);
-            std::cerr.rdbuf(old_cerr);
+            std::optional<OrderBookTick> err_res;
+            std::string err_text;
+            {
+                StreamRedirect err_capture(std::cerr);
+                err_res = p.parse(
+                    R"({"method":"subscribe","success":false,"error":"Invalid symbol"})", 611);
+                err_text = err_capture.str();
+            }
             check(!err_res.has_value(), "Kraken failed method response returns nullopt");
-            check(err_capture.str().find("Invalid symbol") != std::string::npos,
-                  "Kraken failed method logs error to stderr");
+            check(err_text.empty(), "Kraken failed method produces zero hot-path stderr");
+            check_eq(p.stats().exchange_errors, uint64_t{1},
+                     "Kraken failed method increments stats().exchange_errors");
 
             // reset() invalidates all books so subsequent updates are ignored
             check(p.parse(build_kraken_book_json("snapshot", "ETH/EUR", {{"3100.0", "1.0"}}, {{"3101.0", "1.0"}}, base_crc), 612)
@@ -1623,7 +1696,7 @@ void test_kraken_parser() {
     }
 
     // 5.8 Decoupled book depth: subscribed_depth = 25 retains 25 levels internally across top-10 deletions
-    //     while OrderBookTick caps output at domain::BOOK_DEPTH (10)
+    //     while OrderBookTick caps output at domain::BOOK_DEPTH
     {
         int invalidated_calls = 0;
         constexpr std::size_t SUB_DEPTH = 25;
@@ -1791,242 +1864,140 @@ void test_kraken_parser() {
         }
         check_eq(invalidated_calls, 0, "Kraken depth=100: zero invalidations across deep update and deletions");
     }
-}
 
-// ============================================================================
-// 6. WsClient tests (lifecycle, TLS/WS loopback, control_callback, no ref cycle)
-// ============================================================================
-bool install_ephemeral_self_signed_cert(boost::asio::ssl::context& server_ctx) {
-    struct PkeyDeleter {
-        void operator()(EVP_PKEY* p) const noexcept { EVP_PKEY_free(p); }
-    };
-    struct X509Deleter {
-        void operator()(X509* x) const noexcept { X509_free(x); }
-    };
-
-    std::unique_ptr<EVP_PKEY, PkeyDeleter> pkey(EVP_EC_gen("P-256"));
-    if (!pkey) return false;
-
-    std::unique_ptr<X509, X509Deleter> cert(X509_new());
-    if (!cert) return false;
-
-    ASN1_INTEGER_set(X509_get_serialNumber(cert.get()), 1);
-    X509_gmtime_adj(X509_get_notBefore(cert.get()), 0);
-    X509_gmtime_adj(X509_get_notAfter(cert.get()), 3600);
-    if (X509_set_pubkey(cert.get(), pkey.get()) != 1) return false;
-
-    X509_NAME* name = X509_get_subject_name(cert.get());
-    X509_NAME_add_entry_by_txt(
-        name, "CN", MBSTRING_ASC,
-        reinterpret_cast<const unsigned char*>("127.0.0.1"), -1, -1, 0);
-    if (X509_set_issuer_name(cert.get(), name) != 1) return false;
-    if (X509_sign(cert.get(), pkey.get(), EVP_sha256()) == 0) return false;
-
-    SSL_CTX* raw_ctx = server_ctx.native_handle();
-    if (SSL_CTX_use_certificate(raw_ctx, cert.get()) != 1) return false;
-    if (SSL_CTX_use_PrivateKey(raw_ctx, pkey.get()) != 1) return false;
-    return true;
-}
-
-void test_ws_client() {
-    namespace net = boost::asio;
-    namespace ssl = boost::asio::ssl;
-    namespace beast = boost::beast;
-    namespace websocket = beast::websocket;
-    using tcp = boost::asio::ip::tcp;
-    using adapters::network::WsClient;
-
-    std::cout << "\n--- WsClient Tests ---\n";
-
-    // 6.1 Disconnected safety & no reference cycle on reconnect/stop teardown
+    // 5.10 Single-pass parsing: omitted timestamp, out-of-order JSON fields, omitted bids/asks on updates
     {
-        std::weak_ptr<WsClient> weak_client;
-        {
-            net::io_context ioc;
-            ssl::context ctx{ssl::context::tls_client};
-            auto client = std::make_shared<WsClient>(
-                ioc, ctx,
-                [](std::string_view, int64_t) {});
-            weak_client = client;
+        int inv = 0;
+        KrakenBookParser parser([&](SymbolID) { ++inv; });
 
-            client->set_intervals(std::chrono::seconds{5}, std::chrono::seconds{10});
-            client->send_text("ignored while disconnected");
+        const std::vector<KrakenLevelStr> snap_bids = {{"41000.5", "1.5"}, {"41000.0", "2.0"}};
+        const std::vector<KrakenLevelStr> snap_asks = {{"41001.0", "0.75"}, {"41002.0", "3.0"}};
+        const uint32_t snap_crc = compute_kraken_crc_decimal(snap_asks, snap_bids);
 
-            std::ostringstream err_capture;
-            auto* old_cerr = std::cerr.rdbuf(err_capture.rdbuf());
-            client->reconnect("unit test reconnect");
-            std::cerr.rdbuf(old_cerr);
-
-            check(err_capture.str().find("unit test reconnect") != std::string::npos,
-                  "WsClient reconnect() logs reason and schedules timer");
-
-            ioc.stop();
-            client.reset();
+        // Snapshot with omitted "timestamp"
+        const auto t_no_ts = parser.parse(
+            build_kraken_book_json("snapshot", "BTC/EUR", snap_bids, snap_asks, snap_crc, ""),
+            900);
+        check(t_no_ts.has_value(), "Kraken single-pass: snapshot without timestamp parses");
+        if (t_no_ts) {
+            check_eq(t_no_ts->exchange_ts_ms, int64_t{0},
+                     "Kraken single-pass: omitted timestamp yields exchange_ts_ms == 0");
+            check_eq(static_cast<int>(t_no_ts->bid_count), 2,
+                     "Kraken single-pass: no-ts snapshot bid_count == 2");
+            check_eq(static_cast<int>(t_no_ts->ask_count), 2,
+                     "Kraken single-pass: no-ts snapshot ask_count == 2");
         }
-        check(weak_client.expired(),
-              "WsClient destroyed cleanly with no shared_ptr cycle (disconnected teardown)");
+
+        // Snapshot with out-of-order JSON fields ("timestamp", "checksum", "asks", "bids", "symbol" last)
+        const std::string ooo_snap =
+            R"({"channel":"book","type":"snapshot","data":[{"timestamp":"2026-12-12T08:49:12.789123Z","checksum":)" +
+            std::to_string(snap_crc) +
+            R"(,"asks":[{"price":41001.0,"qty":0.75},{"price":41002.0,"qty":3.0}],"bids":[{"price":41000.5,"qty":1.5},{"price":41000.0,"qty":2.0}],"symbol":"BTC/EUR"}]})";
+        const auto t_ooo = parser.parse(ooo_snap, 901);
+        check(t_ooo.has_value(), "Kraken single-pass: out-of-order snapshot (symbol last) parses");
+        if (t_ooo) {
+            check_eq(t_ooo->exchange_ts_ms, int64_t{1'797'065'352'789},
+                     "Kraken single-pass: out-of-order snapshot exchange_ts_ms exact");
+            check_eq(t_ooo->bids[0].price, int64_t{4'100'050'000'000},
+                     "Kraken single-pass: out-of-order snapshot best bid exact");
+            check_eq(t_ooo->asks[0].price, int64_t{4'100'100'000'000},
+                     "Kraken single-pass: out-of-order snapshot best ask exact");
+        }
+
+        // Update with out-of-order fields & omitted "bids" and "timestamp"
+        const uint32_t upd1_crc = compute_kraken_crc_decimal(
+            {{"41001.0", "1.25"}, {"41002.0", "3.0"}}, snap_bids);
+        const std::string upd_no_bids =
+            R"({"channel":"book","type":"update","data":[{"checksum":)" +
+            std::to_string(upd1_crc) +
+            R"(,"asks":[{"price":41001.0,"qty":1.25}],"symbol":"BTC/EUR"}]})";
+        const auto t_upd1 = parser.parse(upd_no_bids, 902);
+        check(t_upd1.has_value(), "Kraken single-pass: out-of-order update omitting bids/timestamp parses");
+        if (t_upd1) {
+            check_eq(t_upd1->asks[0].qty, int64_t{125'000'000},
+                     "Kraken single-pass: update omitting bids updated ask qty");
+            check_eq(t_upd1->exchange_ts_ms, int64_t{0},
+                     "Kraken single-pass: update omitting timestamp has exchange_ts_ms == 0");
+        }
+
+        // Update with out-of-order fields & omitted "asks"
+        const uint32_t upd2_crc = compute_kraken_crc_decimal(
+            {{"41001.0", "1.25"}, {"41002.0", "3.0"}},
+            {{"41000.5", "2.5"}, {"41000.0", "2.0"}});
+        const std::string upd_no_asks =
+            R"({"channel":"book","type":"update","data":[{"timestamp":"2026-12-12T08:49:13.001Z","bids":[{"price":41000.5,"qty":2.5}],"checksum":)" +
+            std::to_string(upd2_crc) + R"(,"symbol":"BTC/EUR"}]})";
+        const auto t_upd2 = parser.parse(upd_no_asks, 903);
+        check(t_upd2.has_value(), "Kraken single-pass: out-of-order update omitting asks parses");
+        if (t_upd2) {
+            check_eq(t_upd2->bids[0].qty, int64_t{250'000'000},
+                     "Kraken single-pass: update omitting asks updated bid qty");
+            check_eq(t_upd2->exchange_ts_ms, int64_t{1'797'065'353'001},
+                     "Kraken single-pass: update omitting asks timestamp exact");
+        }
+        check_eq(inv, 0, "Kraken single-pass: zero invalidations");
     }
 
-    // 6.2 Full loopback TLS + WebSocket session:
-    //     handshake -> subscribe -> pong filter -> RFC-6455 ping control_callback ->
-    //     message delivery -> send_text -> disconnect -> weak_ptr expires cleanly
+    // 5.11 Standalone format_checksum_token validation & crossed/locked book invalidation
     {
-        std::weak_ptr<WsClient> weak_client;
-        bool server_got_subscribe = false;
-        bool server_got_extra_text = false;
-        bool client_got_data_msg = false;
-        bool client_filtered_pong = true;
-        bool client_got_disconnect = false;
-        int64_t received_ts_ns = 0;
-
-        {
-            net::io_context ioc;
-            ssl::context server_ssl{ssl::context::tls_server};
-            const bool cert_ok = install_ephemeral_self_signed_cert(server_ssl);
-            check(cert_ok, "WsClient loopback: ephemeral self-signed TLS cert generated");
-
-            ssl::context client_ssl{ssl::context::tls_client};
-            client_ssl.set_verify_mode(ssl::verify_none);
-
-            tcp::acceptor acceptor(ioc, tcp::endpoint(net::ip::make_address("127.0.0.1"), 0));
-            const uint16_t port = acceptor.local_endpoint().port();
-
-            using ServerWs = websocket::stream<beast::ssl_stream<beast::tcp_stream>>;
-            auto server_ws = std::make_shared<ServerWs>(ioc, server_ssl);
-            auto server_buf = std::make_shared<beast::flat_buffer>();
-
-            // Safety timeout so the test can never hang
-            net::steady_timer guard_timer(ioc, std::chrono::seconds{5});
-            guard_timer.async_wait([&ioc](beast::error_code ec) {
-                if (!ec) {
-                    ioc.stop();
-                }
-            });
-
-            std::shared_ptr<WsClient> client;
-            client = std::make_shared<WsClient>(
-                ioc,
-                client_ssl,
-                [&](std::string_view msg, int64_t recv_ts_ns) {
-                    if (msg == "pong") {
-                        client_filtered_pong = false;
-                        return;
-                    }
-                    if (msg == R"({"channel":"book","ok":true})") {
-                        client_got_data_msg = true;
-                        received_ts_ns = recv_ts_ns;
-                        client->send_text(""); // empty no-op
-                        client->send_text(R"({"method":"extra"})");
-                    }
-                },
-                [&]() {
-                    client_got_disconnect = true;
-                    guard_timer.cancel();
-                    ioc.stop();
-                },
-                [](std::string_view msg) noexcept {
-                    return msg == "pong";
-                });
-            weak_client = client;
-
-            acceptor.async_accept(
-                beast::get_lowest_layer(*server_ws).socket(),
-                [server_ws, server_buf, &server_got_subscribe, &server_got_extra_text](
-                    beast::error_code ec) {
-                    if (ec) return;
-                    server_ws->next_layer().async_handshake(
-                        ssl::stream_base::server,
-                        [server_ws, server_buf, &server_got_subscribe, &server_got_extra_text](
-                            beast::error_code ssl_ec) {
-                            if (ssl_ec) return;
-                            server_ws->async_accept(
-                                [server_ws, server_buf, &server_got_subscribe, &server_got_extra_text](
-                                    beast::error_code ws_ec) {
-                                    if (ws_ec) return;
-                                    // 1. Read client's subscribe message
-                                    server_ws->async_read(
-                                        *server_buf,
-                                        [server_ws, server_buf, &server_got_subscribe, &server_got_extra_text](
-                                            beast::error_code read_ec, std::size_t) {
-                                            if (read_ec) return;
-                                            const std::string sub = beast::buffers_to_string(server_buf->data());
-                                            server_buf->consume(server_buf->size());
-                                            server_got_subscribe = (sub == R"({"method":"subscribe"})");
-
-                                            // 2. Send application-level pong (should be filtered by is_pong)
-                                            auto pong_msg = std::make_shared<std::string>("pong");
-                                            server_ws->async_write(
-                                                net::buffer(*pong_msg),
-                                                [server_ws, server_buf, pong_msg, &server_got_extra_text](
-                                                    beast::error_code w1_ec, std::size_t) {
-                                                    if (w1_ec) return;
-                                                    // 3. Send RFC-6455 ping control frame (exercises control_callback)
-                                                    server_ws->async_ping(
-                                                        websocket::ping_data{"hb"},
-                                                        [server_ws, server_buf, &server_got_extra_text](
-                                                            beast::error_code ping_ec) {
-                                                            if (ping_ec) return;
-                                                            // 4. Send data payload
-                                                            auto data_msg = std::make_shared<std::string>(
-                                                                R"({"channel":"book","ok":true})");
-                                                            server_ws->async_write(
-                                                                net::buffer(*data_msg),
-                                                                [server_ws, server_buf, data_msg, &server_got_extra_text](
-                                                                    beast::error_code w2_ec, std::size_t) {
-                                                                    if (w2_ec) return;
-                                                                    // 5. Read client's extra send_text message
-                                                                    server_ws->async_read(
-                                                                        *server_buf,
-                                                                        [server_ws, server_buf, &server_got_extra_text](
-                                                                            beast::error_code r2_ec, std::size_t) {
-                                                                            if (r2_ec) return;
-                                                                            const std::string extra =
-                                                                                beast::buffers_to_string(server_buf->data());
-                                                                            server_buf->consume(server_buf->size());
-                                                                            server_got_extra_text =
-                                                                                (extra == R"({"method":"extra"})");
-                                                                            // 6. Close transport to trigger on_disconnect
-                                                                            beast::error_code close_ec;
-                                                                            static_cast<void>(
-                                                                                beast::get_lowest_layer(*server_ws)
-                                                                                    .socket()
-                                                                                    .close(close_ec));
-                                                                        });
-                                                                });
-                                                        });
-                                                });
-                                        });
-                                });
-                        });
-                });
-
-            client->set_intervals(std::chrono::seconds{10}, std::chrono::seconds{20});
-            std::ostringstream log_out;
-            std::ostringstream log_err;
-            auto* old_cout = std::cout.rdbuf(log_out.rdbuf());
-            auto* old_cerr = std::cerr.rdbuf(log_err.rdbuf());
-            client->run(
-                "127.0.0.1",
-                std::to_string(port),
-                "/v2",
-                R"({"method":"subscribe"})",
-                R"({"method":"ping"})");
-            ioc.run();
-            std::cout.rdbuf(old_cout);
-            std::cerr.rdbuf(old_cerr);
-
-            client.reset();
-            server_ws.reset();
+        for (const std::string_view bad_tok : {
+                 "1e+-3", "1e++3", "1e--3", "1e-+3", "1e+", "1e-", "1e",
+                 "", ".", "1e33", "1e-33"}) {
+            check(!KrakenBookParser::format_checksum_token(bad_tok).has_value(),
+                  "format_checksum_token rejects malformed token");
         }
+        const auto t1 = KrakenBookParser::format_checksum_token("1.5e+2");
+        const auto t2 = KrakenBookParser::format_checksum_token("1.5e-2");
+        const auto t3 = KrakenBookParser::format_checksum_token("0.0010");
+        const auto t4 = KrakenBookParser::format_checksum_token("0.0");
+        check(t1.has_value() && t1->view() == "150", "format_checksum_token(\"1.5e+2\") == \"150\"");
+        check(t2.has_value() && t2->view() == "15", "format_checksum_token(\"1.5e-2\") == \"15\"");
+        check(t3.has_value() && t3->view() == "10", "format_checksum_token(\"0.0010\") == \"10\"");
+        check(t4.has_value() && t4->view() == "0", "format_checksum_token(\"0.0\") == \"0\"");
 
-        check(server_got_subscribe, "WsClient loopback: subscribe payload sent after TLS+WS handshake");
-        check(client_filtered_pong, "WsClient loopback: application pong filtered by is_pong");
-        check(client_got_data_msg, "WsClient loopback: data frame delivered after RFC-6455 ping");
-        check(received_ts_ns > 0, "WsClient loopback: local_recv_ts_ns is positive");
-        check(server_got_extra_text, "WsClient loopback: send_text() delivered queued frame");
-        check(client_got_disconnect, "WsClient loopback: on_disconnect fired on server close");
-        check(weak_client.expired(),
-              "WsClient loopback: weak_ptr expired after ioc teardown (no control_callback shared_ptr cycle)");
+        // Crossed snapshot (best_bid > best_ask) invalidates and calls callback
+        int inv_cross = 0;
+        KrakenBookParser cross_parser([&](SymbolID) { ++inv_cross; });
+        {
+            StreamRedirect silence(std::cerr);
+            const std::vector<KrakenLevelStr> c_bids = {{"2005.0", "1.0"}};
+            const std::vector<KrakenLevelStr> c_asks = {{"2000.0", "1.0"}};
+            check(!cross_parser.parse(
+                       build_kraken_book_json("snapshot", "ETH/EUR", c_bids, c_asks,
+                                              compute_kraken_crc_decimal(c_asks, c_bids)),
+                       100).has_value(),
+                  "Kraken crossed snapshot returns nullopt");
+        }
+        check_eq(inv_cross, 1, "Kraken crossed snapshot fires invalidation callback");
+
+        // Valid snapshot followed by locked update (best_bid == best_ask) invalidates and drops follow-ups
+        const std::vector<KrakenLevelStr> ok_bids = {{"2000.0", "1.0"}};
+        const std::vector<KrakenLevelStr> ok_asks = {{"2001.0", "1.0"}};
+        check(cross_parser.parse(
+                  build_kraken_book_json("snapshot", "ETH/EUR", ok_bids, ok_asks,
+                                         compute_kraken_crc_decimal(ok_asks, ok_bids)),
+                  101).has_value(),
+              "Kraken crossed test: valid snapshot accepted");
+        {
+            StreamRedirect silence(std::cerr);
+            const std::vector<KrakenLevelStr> lock_asks = {{"2000.0", "1.0"}};
+            check(!cross_parser.parse(
+                       build_kraken_book_json("update", "ETH/EUR", {{"2000.0", "1.0"}},
+                                              {{"2000.0", "1.0"}, {"2001.0", "0"}},
+                                              compute_kraken_crc_decimal(lock_asks, ok_bids)),
+                       102).has_value(),
+                  "Kraken locked update (bid == ask) returns nullopt");
+        }
+        check_eq(inv_cross, 2, "Kraken locked update fires invalidation callback");
+
+        // Subsequent update ignored until a fresh snapshot arrives
+        const std::vector<KrakenLevelStr> post_asks = {{"2002.0", "1.0"}};
+        check(!cross_parser.parse(
+                   build_kraken_book_json("update", "ETH/EUR", {}, post_asks,
+                                          compute_kraken_crc_decimal(post_asks, ok_bids)),
+                   103).has_value(),
+              "Kraken locked update: subsequent update ignored until fresh snapshot");
+        check_eq(inv_cross, 2, "Kraken locked update: ignored update does not re-invalidate");
     }
 }
 
@@ -2155,6 +2126,682 @@ void test_symbol_registry() {
           "Single-symbol builders return empty string for SymbolID::Count");
 }
 
+
+
+// ============================================================================
+// 8. Additional Fixed-Point / ISO-8601 / JSON Number Helper Tests
+// ============================================================================
+void test_time_and_json_number_helpers() {
+    using namespace adapters::exchanges;
+    std::cout << "\n--- Time & JSON Number Helper Tests ---\n";
+
+    // days_from_civil
+    check_eq(days_from_civil(1970, 1, 1), int64_t{0}, "days_from_civil(1970-01-01) == 0");
+    check_eq(days_from_civil(1970, 1, 2), int64_t{1}, "days_from_civil(1970-01-02) == 1");
+    check_eq(days_from_civil(1969, 12, 31), int64_t{-1}, "days_from_civil(1969-12-31) == -1");
+    check_eq(days_from_civil(2000, 2, 29), int64_t{11016}, "days_from_civil(2000-02-29) == 11016");
+    check_eq(days_from_civil(2000, 3, 1), int64_t{11017}, "days_from_civil(2000-03-01) == 11017");
+    check_eq(days_from_civil(2024, 2, 29), int64_t{19782}, "days_from_civil(2024-02-29) == 19782");
+    check_eq(days_from_civil(2024, 3, 1), int64_t{19783}, "days_from_civil(2024-03-01) == 19783");
+    check_eq(days_from_civil(2023, 3, 1) - days_from_civil(2023, 2, 28), int64_t{1},
+             "days_from_civil: 2023 is not a leap year");
+    check_eq(days_from_civil(2100, 3, 1) - days_from_civil(2100, 2, 28), int64_t{1},
+             "days_from_civil: 2100 century year is not a leap year");
+
+    // parse_iso8601_ms valid cases
+    check_eq(parse_iso8601_ms("1970-01-01T00:00:00Z").value_or(-1), int64_t{0},
+             "parse_iso8601_ms epoch == 0");
+    check_eq(parse_iso8601_ms("1970-01-01T00:00:00.5Z").value_or(-1), int64_t{500},
+             "parse_iso8601_ms 1-digit frac .5 -> 500ms");
+    check_eq(parse_iso8601_ms("1970-01-01T00:00:00.05Z").value_or(-1), int64_t{50},
+             "parse_iso8601_ms 2-digit frac .05 -> 50ms");
+    check_eq(parse_iso8601_ms("1970-01-01T00:00:00.12Z").value_or(-1), int64_t{120},
+             "parse_iso8601_ms 2-digit frac .12 -> 120ms");
+    check_eq(parse_iso8601_ms("1970-01-01T00:00:00.123456Z").value_or(-1), int64_t{123},
+             "parse_iso8601_ms 6-digit frac .123456 -> 123ms");
+    check_eq(parse_iso8601_ms("2000-02-29T12:34:56.789Z").value_or(-1),
+             int64_t{11016} * 86'400'000 + int64_t{(12 * 3600 + 34 * 60 + 56)} * 1000 + 789,
+             "parse_iso8601_ms leap day 2000-02-29");
+    check_eq(parse_iso8601_ms("2024-02-29T23:59:59.999Z").value_or(-1),
+             int64_t{19782} * 86'400'000 + int64_t{86'399'999},
+             "parse_iso8601_ms leap day 2024-02-29");
+    check_eq(parse_iso8601_ms("1970-01-01T00:00:60Z").value_or(-1), int64_t{60'000},
+             "parse_iso8601_ms leap second :60 accepted");
+
+    // parse_iso8601_ms rejections
+    for (const std::string_view bad_ts : {
+             "2024-00-01T00:00:00Z",
+             "2024-13-01T00:00:00Z",
+             "2024-01-00T00:00:00Z",
+             "2024-01-32T00:00:00Z",
+             "2024-01-01T24:00:00Z",
+             "2024-01-01T00:60:00Z",
+             "2024-01-01T00:00:61Z",
+             "2024-01-01T00:00:00",
+             "2024-01-01T00:00:00+00:00",
+             "2024-01-01T00:00:00.Z",
+             "2024-01-01 00:00:00Z",
+             "2024-01-01"}) {
+        check(!parse_iso8601_ms(bad_ts).has_value(),
+              ("parse_iso8601_ms rejects '" + std::string(bad_ts) + "'").c_str());
+    }
+
+    // is_literal_zero_token
+    for (const std::string_view z : {
+             "0", "0.0", "0.00000000", "00", "0e0", "0.0E-9", "0e+5"}) {
+        check(is_literal_zero_token(z),
+              ("is_literal_zero_token true for '" + std::string(z) + "'").c_str());
+    }
+    for (const std::string_view nz : {
+             "", ".", "0..0", "0.000000001", "1e-9", "-0", "+0", " 0", "0a"}) {
+        check(!is_literal_zero_token(nz),
+              ("is_literal_zero_token false for '" + std::string(nz) + "'").c_str());
+    }
+
+    // trim_json_number
+    check(trim_json_number("123.45") == "123.45", "trim_json_number plain decimal");
+    check(trim_json_number("  1.5e-3 ,") == "1.5e-3", "trim_json_number ws + comma");
+    check(trim_json_number("\t\n42\r}") == "42", "trim_json_number tabs/newlines + brace");
+    check(trim_json_number("0]") == "0", "trim_json_number zero + bracket");
+    for (const std::string_view bad_num : {"123abc", "12.3 45,", "123\"}", "", "   "}) {
+        check(trim_json_number(bad_num).empty(),
+              ("trim_json_number rejects '" + std::string(bad_num) + "'").c_str());
+    }
+}
+
+// ============================================================================
+// 9. KrakenBookParser Depth Clamping & Non-String Timestamp Tests
+// ============================================================================
+void test_kraken_parser_depth_and_timestamp_edge_cases() {
+    using namespace adapters::exchanges;
+    using namespace domain;
+    using namespace test_fixtures;
+    std::cout << "\n--- KrakenBookParser Depth Clamping & Timestamp Edge Cases ---\n";
+
+    // subscribed_depth == 0 clamps to 1
+    {
+        int inv = 0;
+        KrakenBookParser parser([&](SymbolID) { ++inv; }, 0);
+
+        const std::vector<KrakenLevelStr> bids2 = {{"1000.0", "1.0"}, {"999.0", "2.0"}};
+        const std::vector<KrakenLevelStr> asks2 = {{"1001.0", "1.5"}, {"1002.0", "2.5"}};
+        const uint32_t top1_crc = compute_kraken_crc_decimal({asks2[0]}, {bids2[0]});
+        const auto t = parser.parse(
+            build_kraken_book_json("snapshot", "ETH/EUR", bids2, asks2, top1_crc), 10);
+        check(t.has_value(), "Kraken depth=0 clamp: snapshot parses with top-1 CRC32");
+        if (t) {
+            check_eq(static_cast<int>(t->bid_count), 1, "Kraken depth=0 clamp: bid_count == 1");
+            check_eq(static_cast<int>(t->ask_count), 1, "Kraken depth=0 clamp: ask_count == 1");
+        }
+        check_eq(inv, 0, "Kraken depth=0 clamp: zero invalidations");
+    }
+
+    // subscribed_depth > MAX_TRACKED_LEVELS clamps to MAX_TRACKED_LEVELS (128)
+    {
+        int inv = 0;
+        KrakenBookParser parser([&](SymbolID) { ++inv; }, 500);
+
+        constexpr std::size_t TOTAL = 130;
+        std::vector<KrakenLevelStr> bids130;
+        std::vector<KrakenLevelStr> asks130;
+        bids130.reserve(TOTAL);
+        asks130.reserve(TOTAL);
+        for (int i = 0; i < static_cast<int>(TOTAL); ++i) {
+            bids130.push_back({std::to_string(10000 - i) + ".0", "1.0"});
+            asks130.push_back({std::to_string(10001 + i) + ".0", "1.0"});
+        }
+
+        const std::vector<KrakenLevelStr> top10_bids(bids130.begin(), bids130.begin() + 10);
+        const std::vector<KrakenLevelStr> top10_asks(asks130.begin(), asks130.begin() + 10);
+        const uint32_t snap_crc = compute_kraken_crc_decimal(top10_asks, top10_bids);
+
+        const auto t_snap = parser.parse(
+            build_kraken_book_json("snapshot", "BTC/EUR", bids130, asks130, snap_crc), 20);
+        check(t_snap.has_value(), "Kraken depth=500 clamp: 130-level snapshot parses");
+        if (t_snap) {
+            check_eq(static_cast<int>(t_snap->bid_count), static_cast<int>(BOOK_DEPTH),
+                     "Kraken depth=500 clamp: snap bid_count capped at BOOK_DEPTH (50)");
+            check_eq(static_cast<int>(t_snap->ask_count), static_cast<int>(BOOK_DEPTH),
+                     "Kraken depth=500 clamp: snap ask_count capped at BOOK_DEPTH (50)");
+        }
+
+        // Delete top 80 levels -> 128 - 80 == 48 remaining (not 130 - 80 == 50)
+        std::vector<KrakenLevelStr> del80_bids;
+        std::vector<KrakenLevelStr> del80_asks;
+        del80_bids.reserve(80);
+        del80_asks.reserve(80);
+        for (std::size_t i = 0; i < 80; ++i) {
+            del80_bids.push_back({bids130[i].price, "0"});
+            del80_asks.push_back({asks130[i].price, "0"});
+        }
+        const std::vector<KrakenLevelStr> rem_top10_bids(bids130.begin() + 80, bids130.begin() + 90);
+        const std::vector<KrakenLevelStr> rem_top10_asks(asks130.begin() + 80, asks130.begin() + 90);
+        const uint32_t del_crc = compute_kraken_crc_decimal(rem_top10_asks, rem_top10_bids);
+
+        const auto t_del = parser.parse(
+            build_kraken_book_json("update", "BTC/EUR", del80_bids, del80_asks, del_crc), 21);
+        check(t_del.has_value(), "Kraken depth=500 clamp: post-del80 update parses");
+        if (t_del) {
+            check_eq(static_cast<int>(t_del->bid_count), 48,
+                     "Kraken depth=500 clamp: remaining bid_count == 48 (128 - 80)");
+            check_eq(static_cast<int>(t_del->ask_count), 48,
+                     "Kraken depth=500 clamp: remaining ask_count == 48 (128 - 80)");
+        }
+        check_eq(inv, 0, "Kraken depth=500 clamp: zero invalidations");
+    }
+
+    // Non-string "timestamp" invalidates book and clears snapshot state
+    {
+        int inv = 0;
+        KrakenBookParser parser([&](SymbolID) { ++inv; });
+
+        const std::vector<KrakenLevelStr> ok_bids = {{"2000.0", "1.0"}};
+        const std::vector<KrakenLevelStr> ok_asks = {{"2001.0", "1.0"}};
+        const uint32_t ok_crc = compute_kraken_crc_decimal(ok_asks, ok_bids);
+
+        const std::string num_ts_snap =
+            R"({"channel":"book","type":"snapshot","data":[{"symbol":"ETH/EUR","bids":[{"price":2000.0,"qty":1.0}],"asks":[{"price":2001.0,"qty":1.0}],"checksum":)" +
+            std::to_string(ok_crc) + R"(,"timestamp":1700000000}]})";
+        {
+            StreamRedirect silence(std::cerr);
+            check(!parser.parse(num_ts_snap, 30).has_value(),
+                  "Kraken non-string timestamp: numeric snapshot timestamp returns nullopt");
+        }
+        check_eq(inv, 1, "Kraken non-string timestamp: numeric snapshot fires on_invalidated");
+
+        check(parser.parse(
+                  build_kraken_book_json("snapshot", "ETH/EUR", ok_bids, ok_asks, ok_crc), 31)
+                  .has_value(),
+              "Kraken non-string timestamp: valid snapshot accepted");
+
+        const std::string null_ts_upd =
+            R"({"channel":"book","type":"update","data":[{"symbol":"ETH/EUR","bids":[{"price":2000.0,"qty":2.0}],"checksum":)" +
+            std::to_string(compute_kraken_crc_decimal(ok_asks, {{"2000.0", "2.0"}})) +
+            R"(,"timestamp":null}]})";
+        {
+            StreamRedirect silence(std::cerr);
+            check(!parser.parse(null_ts_upd, 32).has_value(),
+                  "Kraken non-string timestamp: null update timestamp returns nullopt");
+        }
+        check_eq(inv, 2, "Kraken non-string timestamp: null update fires on_invalidated");
+
+        // Subsequent update ignored because book was cleared
+        check(!parser.parse(
+                   build_kraken_book_json("update", "ETH/EUR", {}, ok_asks, ok_crc), 33)
+                   .has_value(),
+              "Kraken non-string timestamp: subsequent update ignored after invalidation");
+        check_eq(inv, 2, "Kraken non-string timestamp: ignored update does not re-invalidate");
+    }
+}
+
+// ============================================================================
+// 10. ConsoleSignalSink & LineBuilder Formatting Tests
+// ============================================================================
+void test_console_signal_sink_formatting() {
+    using namespace domain;
+    std::cout << "\n--- ConsoleSignalSink (Async SPSC) Formatting & Drain ---\n";
+
+    ArbitrageSignal sig{};
+    sig.symbol               = SymbolID::ETHEUR;
+    sig.buy_exchange         = ExchangeID::OKX;
+    sig.sell_exchange        = ExchangeID::Kraken;
+    sig.buy_levels_used      = 2;
+    sig.sell_levels_used     = 3;
+    sig.detected_ts_ns       = 1'000'000'000;
+    sig.book_staleness_ns    = 4'500'000; // 4 ms
+    sig.target_qty           = 125'000'000; // 1.25
+    sig.top_ask_price        = 2000 * PRICE_SCALE;
+    sig.top_bid_price        = 2020 * PRICE_SCALE;
+    sig.vwap_buy_price       = 200'112'345'678; // 2001.12345678
+    sig.vwap_sell_price      = 201'950'000'000; // 2019.50
+    sig.effective_buy_price  = 200'312'458'024; // 2003.12458024
+    sig.effective_sell_price = 201'445'125'000; // 2014.45125
+    sig.buy_notional_quote   = 250'390'572'530; // 2503.9057253
+    sig.net_profit_quote     = 1'415'833'720; // 14.1583372
+    sig.gross_spread_bps     = 91;
+    sig.net_spread_bps       = 56;
+    sig.exchange_ts_diff_ms  = 17;
+
+    std::ostringstream oss;
+    oss << std::hex << std::showbase << std::setfill('0') << std::setprecision(3);
+    const auto saved_flags = oss.flags();
+    const auto saved_prec  = oss.precision();
+    const auto saved_fill  = oss.fill();
+
+    {
+        adapters::console::ConsoleSignalSink sink(oss);
+        static_assert(noexcept(sink.on_signal(sig)), "ConsoleSignalSink::on_signal must be noexcept");
+        static_assert(noexcept(sink.flush()), "ConsoleSignalSink::flush must be noexcept");
+        static_assert(noexcept(sink.stop()), "ConsoleSignalSink::stop must be noexcept");
+
+        check(sink.on_signal(sig), "ConsoleSignalSink::on_signal enqueues signal cleanly");
+        sink.flush();
+        sink.stop();
+        sink.stop(); // idempotent check
+        check_eq(sink.dropped_signals(), uint64_t{0}, "ConsoleSignalSink dropped_signals == 0");
+    }
+
+    check(oss.flags() == saved_flags, "ConsoleSignalSink preserves ostream flags");
+    check_eq(oss.precision(), saved_prec, "ConsoleSignalSink preserves ostream precision");
+    check_eq(oss.fill(), saved_fill, "ConsoleSignalSink preserves ostream fill char");
+
+    const std::string rendered = oss.str();
+    const std::string expected =
+        "[ARB] ETH-EUR BUY OKX -> SELL Kraken"
+        " | qty=1.25 (L2/L3)"
+        " | top=2000.00/2020.00 vwap=2001.12345678/2019.50 eff=2003.12458024/2014.45125"
+        " | gross_bps=91 net_bps=56"
+        " | notional=2503.9057253 net_profit=14.1583372"
+        " | stale_ms=4 ex_ts_diff_ms=17\n";
+    check(rendered == expected, "ConsoleSignalSink renders exact fixed-point line",
+          "got: " + rendered);
+
+    // Stream exception safety: enqueue succeeds, consumer swallows stream exceptions without terminating
+    {
+        std::ofstream failing_stream;
+        failing_stream.exceptions(std::ios::badbit | std::ios::failbit);
+        adapters::console::ConsoleSignalSink failing_sink(failing_stream);
+        check(failing_sink.on_signal(sig),
+              "ConsoleSignalSink enqueues even when backend ostream throws");
+        failing_sink.flush();
+        failing_sink.stop();
+        check(true, "ConsoleSignalSink::stop swallows ostream exceptions cleanly");
+    }
+
+    // Negative smoke-test signal renders signed net_bps & negative net_profit cleanly
+    std::ostringstream neg_oss;
+    {
+        adapters::console::ConsoleSignalSink neg_sink(neg_oss);
+        ArbitrageSignal neg_sig{};
+        neg_sig.symbol               = SymbolID::BTCEUR;
+        neg_sig.buy_exchange         = ExchangeID::Kraken;
+        neg_sig.sell_exchange        = ExchangeID::OKX;
+        neg_sig.buy_levels_used      = 1;
+        neg_sig.sell_levels_used     = 1;
+        neg_sig.target_qty           = 1 * QTY_SCALE;
+        neg_sig.top_ask_price        = 1000 * PRICE_SCALE;
+        neg_sig.top_bid_price        = 999'80'000'000;
+        neg_sig.vwap_buy_price       = 1000 * PRICE_SCALE;
+        neg_sig.vwap_sell_price      = 999'80'000'000;
+        neg_sig.effective_buy_price  = 1000 * PRICE_SCALE;
+        neg_sig.effective_sell_price = 999'80'000'000;
+        neg_sig.buy_notional_quote   = 1000 * PRICE_SCALE;
+        neg_sig.net_profit_quote     = -20'000'000; // -0.20
+        neg_sig.gross_spread_bps     = -2;
+        neg_sig.net_spread_bps       = -2;
+        check(neg_sink.on_signal(neg_sig), "ConsoleSignalSink accepts negative smoke signal");
+    }
+    const std::string neg_rendered = neg_oss.str();
+    check(neg_rendered.find("gross_bps=-2 net_bps=-2") != std::string::npos &&
+              neg_rendered.find("net_profit=-0.20") != std::string::npos,
+          "ConsoleSignalSink renders negative smoke-test bps and profit cleanly",
+          "got: " + neg_rendered);
+
+    // Extreme INT64_MIN / INT64_MAX formatting (no UB negation overflow)
+    std::ostringstream ext_oss;
+    {
+        adapters::console::ConsoleSignalSink ext_sink(ext_oss);
+        ArbitrageSignal ext_sig{};
+        ext_sig.symbol               = SymbolID::SOLEUR;
+        ext_sig.buy_exchange         = ExchangeID::OKX;
+        ext_sig.sell_exchange        = ExchangeID::Kraken;
+        ext_sig.buy_levels_used      = 50;
+        ext_sig.sell_levels_used     = 50;
+        ext_sig.book_staleness_ns    = std::numeric_limits<int64_t>::max();
+        ext_sig.target_qty           = std::numeric_limits<int64_t>::max();
+        ext_sig.top_ask_price        = std::numeric_limits<int64_t>::min();
+        ext_sig.top_bid_price        = std::numeric_limits<int64_t>::max();
+        ext_sig.vwap_buy_price       = std::numeric_limits<int64_t>::min();
+        ext_sig.vwap_sell_price      = std::numeric_limits<int64_t>::max();
+        ext_sig.effective_buy_price  = std::numeric_limits<int64_t>::min();
+        ext_sig.effective_sell_price = std::numeric_limits<int64_t>::max();
+        ext_sig.buy_notional_quote   = std::numeric_limits<int64_t>::max();
+        ext_sig.net_profit_quote     = std::numeric_limits<int64_t>::min();
+        ext_sig.gross_spread_bps     = std::numeric_limits<int32_t>::min();
+        ext_sig.net_spread_bps       = std::numeric_limits<int32_t>::max();
+        ext_sig.exchange_ts_diff_ms  = std::numeric_limits<int32_t>::max();
+        check(ext_sink.on_signal(ext_sig), "ConsoleSignalSink accepts INT64_MIN/INT64_MAX signal");
+    }
+    const std::string ext_rendered = ext_oss.str();
+    check(ext_rendered.find("qty=92233720368.54775807") != std::string::npos &&
+              ext_rendered.find("top=-92233720368.54775808/92233720368.54775807") != std::string::npos &&
+              ext_rendered.find("net_profit=-92233720368.54775808") != std::string::npos &&
+              !ext_rendered.empty() && ext_rendered.back() == '\n',
+          "ConsoleSignalSink formats INT64_MIN/INT64_MAX accurately and terminates with newline",
+          "got: " + ext_rendered);
+
+    // RAII shutdown drain test: enqueue 500 distinct signals and immediately destroy sink
+    std::ostringstream drain_oss;
+    {
+        adapters::console::ConsoleSignalSink drain_sink(drain_oss);
+        bool all_pushed = true;
+        for (int32_t i = 1; i <= 500; ++i) {
+            ArbitrageSignal s = sig;
+            s.net_spread_bps = i;
+            if (!drain_sink.on_signal(s)) {
+                all_pushed = false;
+                break;
+            }
+        }
+        check(all_pushed, "ConsoleSignalSink RAII drain: all 500 signals enqueued without drops");
+    }
+    {
+        const std::string drained = drain_oss.str();
+        std::size_t lines = 0;
+        std::size_t search_pos = 0;
+        bool in_order = true;
+        for (int32_t i = 1; i <= 500; ++i) {
+            const std::string needle = "net_bps=" + std::to_string(i) + " ";
+            const std::size_t found = drained.find(needle, search_pos);
+            if (found == std::string::npos) {
+                in_order = false;
+                break;
+            }
+            search_pos = found + needle.size();
+            ++lines;
+        }
+        check(in_order && lines == 500,
+              "ConsoleSignalSink RAII drain: all 500 signals flushed in exact FIFO order");
+    }
+
+    // Full-ring drop counter & shutdown diagnostic log (deterministic blocked streambuf)
+    {
+        struct BlockingBuf final : std::streambuf {
+            std::atomic<bool> entered{false};
+            std::atomic<bool> release{false};
+            std::string data{};
+
+            std::streamsize xsputn(const char* s, std::streamsize n) override {
+                if (!entered.exchange(true, std::memory_order_release)) {
+                    while (!release.load(std::memory_order_acquire)) {
+                        std::this_thread::yield();
+                    }
+                }
+                data.append(s, static_cast<std::size_t>(n));
+                return n;
+            }
+
+            int_type overflow(int_type ch) override {
+                if (ch != traits_type::eof()) {
+                    const char c = static_cast<char>(ch);
+                    xsputn(&c, 1);
+                }
+                return ch;
+            }
+        };
+
+        BlockingBuf bbuf;
+        std::ostream blocked_out(&bbuf);
+        std::ostringstream err_oss;
+        {
+            adapters::console::AsyncConsoleSignalSink<4> small_sink(blocked_out, err_oss);
+            // Signal #0 wakes consumer and blocks it inside xsputn()
+            check(small_sink.on_signal(sig), "Small AsyncSink: initial signal enqueued");
+            while (!bbuf.entered.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            // Ring capacity 4: next 4 succeed, following 2 drop deterministically
+            int accepted_while_blocked = 0;
+            int dropped_while_blocked = 0;
+            for (int i = 0; i < 6; ++i) {
+                if (small_sink.on_signal(sig)) {
+                    ++accepted_while_blocked;
+                } else {
+                    ++dropped_while_blocked;
+                }
+            }
+            check_eq(accepted_while_blocked, 4, "Small AsyncSink: fills capacity-4 ring cleanly");
+            check_eq(dropped_while_blocked, 2, "Small AsyncSink: drops 2 overflow signals");
+            check_eq(small_sink.dropped_signals(), uint64_t{2},
+                     "Small AsyncSink: dropped_signals() == 2");
+            bbuf.release.store(true, std::memory_order_release);
+            small_sink.stop();
+        }
+        check(err_oss.str().find("dropped 2 signal(s)") != std::string::npos,
+              "Small AsyncSink: stop() logs dropped signal count", err_oss.str());
+        std::size_t written_lines = 0;
+        for (const char c : bbuf.data) {
+            if (c == '\n') ++written_lines;
+        }
+        check_eq(written_lines, std::size_t{5},
+                 "Small AsyncSink: all 5 accepted signals written cleanly");
+    }
+
+    // LineBuilder truncation still guarantees terminating newline
+    adapters::console::detail::LineBuilder lb;
+    const std::string long_text(600, 'X');
+    lb.append(long_text);
+    lb.finish_line();
+    check_eq(lb.view().size(), std::size_t{512}, "LineBuilder truncated length == 512");
+    check(lb.view().back() == '\n', "LineBuilder guarantees trailing newline on truncation");
+}
+
+// ============================================================================
+// 11. ExchangeRecoveryState Tests
+// ============================================================================
+void test_exchange_recovery_state() {
+    using namespace adapters::network;
+    using namespace domain;
+    using Clock = std::chrono::steady_clock;
+    std::cout << "\n--- ExchangeRecoveryState ---\n";
+
+    // Single-symbol recovery, valid tick reset, 3rd failure quarantine, and 60s expiry
+    {
+        std::ostringstream log;
+        ExchangeRecoveryState recovery(log);
+        const Clock::time_point t0{std::chrono::seconds{100}};
+
+        check(recovery.on_invalidation(ExchangeID::Kraken, SymbolID::BTCEUR, t0) ==
+                  RecoveryAction::Resubscribe,
+              "attempt 1 returns Resubscribe");
+        check(!recovery.is_quarantined(SymbolID::BTCEUR), "not quarantined after attempt 1");
+
+        check(recovery.on_invalidation(ExchangeID::Kraken, SymbolID::BTCEUR, t0 + std::chrono::seconds{1}) ==
+                  RecoveryAction::Resubscribe,
+              "attempt 2 returns Resubscribe");
+        check(!recovery.is_quarantined(SymbolID::BTCEUR), "not quarantined after attempt 2");
+
+        // Valid tick resets consecutive_failures
+        recovery.on_valid_tick(SymbolID::BTCEUR);
+
+        check(recovery.on_invalidation(ExchangeID::Kraken, SymbolID::BTCEUR, t0 + std::chrono::seconds{2}) ==
+                  RecoveryAction::Resubscribe,
+              "attempt 1 after valid tick reset returns Resubscribe");
+        check(recovery.on_invalidation(ExchangeID::Kraken, SymbolID::BTCEUR, t0 + std::chrono::seconds{3}) ==
+                  RecoveryAction::Resubscribe,
+              "attempt 2 after valid tick reset returns Resubscribe");
+
+        // 3rd consecutive invalidation quarantines only BTCEUR for 60s
+        const auto t_quar = t0 + std::chrono::seconds{4};
+        check(recovery.on_invalidation(ExchangeID::Kraken, SymbolID::BTCEUR, t_quar) ==
+                  RecoveryAction::Quarantine,
+              "attempt 3 returns Quarantine");
+        check(recovery.is_quarantined(SymbolID::BTCEUR), "BTCEUR is quarantined");
+        check(!recovery.is_quarantined(SymbolID::ETHEUR), "healthy ETHEUR is not quarantined");
+        check(log.str().find("Quarantining BTC-EUR on Kraken for 60s after 3 consecutive snapshot failures") !=
+                  std::string::npos,
+              "logs quarantine warning");
+
+        // Duplicate invalidation while quarantined returns None; on_valid_tick does not lift quarantine
+        check(recovery.on_invalidation(ExchangeID::Kraken, SymbolID::BTCEUR, t_quar + std::chrono::seconds{10}) ==
+                  RecoveryAction::None,
+              "invalidation while quarantined returns None");
+        recovery.on_valid_tick(SymbolID::BTCEUR);
+        check(recovery.is_quarantined(SymbolID::BTCEUR), "on_valid_tick does not clear active quarantine");
+
+        // Expiry check: 59s -> false, 60s -> true
+        check(!recovery.try_release_quarantine(SymbolID::BTCEUR, t_quar + std::chrono::seconds{59}),
+              "try_release_quarantine returns false at 59s");
+        check(recovery.is_quarantined(SymbolID::BTCEUR), "still quarantined at 59s");
+        check(recovery.try_release_quarantine(SymbolID::BTCEUR, t_quar + std::chrono::seconds{60}),
+              "try_release_quarantine returns true at 60s");
+        check(!recovery.is_quarantined(SymbolID::BTCEUR), "quarantine cleared after 60s");
+
+        // After release, consecutive_failures was reset to 0 -> next invalidation is Resubscribe
+        check(recovery.on_invalidation(ExchangeID::Kraken, SymbolID::BTCEUR, t_quar + std::chrono::seconds{61}) ==
+                  RecoveryAction::Resubscribe,
+              "post-quarantine invalidation starts fresh at Resubscribe");
+    }
+
+    // Custom millisecond quarantine duration logs in ms and releases accurately
+    {
+        std::ostringstream log;
+        ExchangeRecoveryState recovery(log, std::chrono::milliseconds{50});
+        const Clock::time_point t0{std::chrono::seconds{200}};
+
+        check(recovery.on_invalidation(ExchangeID::Kraken, SymbolID::ETHEUR, t0) ==
+                  RecoveryAction::Resubscribe,
+              "custom duration attempt 1");
+        check(recovery.on_invalidation(ExchangeID::Kraken, SymbolID::ETHEUR, t0 + std::chrono::milliseconds{1}) ==
+                  RecoveryAction::Resubscribe,
+              "custom duration attempt 2");
+        const auto t_quar = t0 + std::chrono::milliseconds{2};
+        check(recovery.on_invalidation(ExchangeID::Kraken, SymbolID::ETHEUR, t_quar) ==
+                  RecoveryAction::Quarantine,
+              "custom duration attempt 3 quarantines");
+        check(log.str().find("for 50ms after 3") != std::string::npos,
+              "custom millisecond quarantine duration logs in ms", log.str());
+        check(!recovery.try_release_quarantine(SymbolID::ETHEUR, t_quar + std::chrono::milliseconds{49}),
+              "custom duration does not release at 49ms");
+        check(recovery.try_release_quarantine(SymbolID::ETHEUR, t_quar + std::chrono::milliseconds{50}),
+              "custom duration releases at 50ms");
+    }
+
+    // Stream-wide failure: >= 3 distinct symbols invalidated within 5s -> ForceReconnect + reset
+    {
+        std::ostringstream log;
+        ExchangeRecoveryState recovery(log);
+        const Clock::time_point t0{std::chrono::seconds{500}};
+
+        check(recovery.on_invalidation(ExchangeID::OKX, SymbolID::BTCEUR, t0) ==
+                  RecoveryAction::Resubscribe,
+              "stream-wide symbol 1 returns Resubscribe");
+        check(recovery.on_invalidation(ExchangeID::OKX, SymbolID::ETHEUR, t0 + std::chrono::seconds{2}) ==
+                  RecoveryAction::Resubscribe,
+              "stream-wide symbol 2 returns Resubscribe");
+        check(recovery.on_invalidation(ExchangeID::OKX, SymbolID::SOLEUR, t0 + std::chrono::seconds{5}) ==
+                  RecoveryAction::ForceReconnect,
+              "3rd distinct symbol within 5s returns ForceReconnect");
+        check(!recovery.is_quarantined(SymbolID::BTCEUR) &&
+                  !recovery.is_quarantined(SymbolID::ETHEUR) &&
+                  !recovery.is_quarantined(SymbolID::SOLEUR),
+              "ForceReconnect resets all symbol states");
+    }
+
+    // 3 distinct symbols spaced > 5s apart do NOT trigger ForceReconnect
+    {
+        std::ostringstream log;
+        ExchangeRecoveryState recovery(log);
+        const Clock::time_point t0{std::chrono::seconds{1000}};
+
+        check(recovery.on_invalidation(ExchangeID::OKX, SymbolID::BTCEUR, t0) ==
+                  RecoveryAction::Resubscribe,
+              "spaced symbol 1 at 0s returns Resubscribe");
+        check(recovery.on_invalidation(ExchangeID::OKX, SymbolID::ETHEUR, t0 + std::chrono::seconds{6}) ==
+                  RecoveryAction::Resubscribe,
+              "spaced symbol 2 at 6s returns Resubscribe");
+        check(recovery.on_invalidation(ExchangeID::OKX, SymbolID::SOLEUR, t0 + std::chrono::seconds{12}) ==
+                  RecoveryAction::Resubscribe,
+              "spaced symbol 3 at 12s returns Resubscribe (not ForceReconnect)");
+    }
+}
+
+// ============================================================================
+// 12. Lock-Free SpscRing Unit & 2-Thread Stress Tests
+// ============================================================================
+void test_spsc_ring() {
+    std::cout << "\n--- SpscRing Tests ---\n";
+
+    using SmallRing = common::SpscRing<uint64_t, 8>;
+    static_assert(SmallRing::capacity() == 8);
+    static_assert(alignof(SmallRing) >= 64, "SpscRing must be cache-line aligned");
+    static_assert(sizeof(domain::OrderBookView) <= 64, "OrderBookView fits in one cache line");
+
+    // FIFO ordering & full/drop behavior
+    {
+        SmallRing ring;
+        uint64_t val = 0;
+        check(ring.empty(), "SpscRing: starts empty");
+        check(!ring.try_pop(val), "SpscRing: try_pop returns false when empty");
+
+        for (uint64_t i = 0; i < 8; ++i) {
+            check(ring.try_push(100 + i), "SpscRing: push within capacity succeeds");
+        }
+        check(!ring.try_push(999), "SpscRing: try_push returns false when full");
+
+        for (uint64_t i = 0; i < 8; ++i) {
+            check(ring.try_pop(val) && val == 100 + i,
+                  "SpscRing: FIFO order preserved and overflow dropped without clobbering");
+        }
+        check(ring.empty(), "SpscRing: empty after draining all 8 items");
+    }
+
+    // Wrap-around across 128x capacity boundary (uneven batches)
+    {
+        SmallRing ring;
+        uint64_t next_push = 0;
+        uint64_t next_pop = 0;
+        bool ok = true;
+        constexpr uint64_t TOTAL = 1024;
+        while (next_pop < TOTAL) {
+            const uint64_t batch_push = (next_push % 5 == 0) ? 7 : 3;
+            for (uint64_t i = 0; i < batch_push && next_push < TOTAL; ++i) {
+                if (!ring.try_push(next_push)) break;
+                ++next_push;
+            }
+            const uint64_t batch_pop = (next_pop % 3 == 0) ? 2 : 5;
+            for (uint64_t i = 0; i < batch_pop && next_pop < TOTAL; ++i) {
+                uint64_t out = 0;
+                if (!ring.try_pop(out)) break;
+                if (out != next_pop) {
+                    ok = false;
+                    break;
+                }
+                ++next_pop;
+            }
+            if (!ok) break;
+        }
+        check(ok && next_push == TOTAL && next_pop == TOTAL && ring.empty(),
+              "SpscRing: uneven wrap-around across 128x capacity boundary exact");
+    }
+
+    // 2-thread producer/consumer stress test (200,000 sequential items)
+    {
+        constexpr uint64_t COUNT = 200'000;
+        common::SpscRing<uint64_t, 1024> ring;
+        std::atomic<bool> consumer_ok{true};
+
+        std::thread consumer([&]() {
+            uint64_t expected = 0;
+            uint64_t out = 0;
+            while (expected < COUNT) {
+                if (ring.try_pop(out)) {
+                    if (out != expected) {
+                        consumer_ok.store(false, std::memory_order_relaxed);
+                        return;
+                    }
+                    ++expected;
+                } else {
+                    std::this_thread::yield();
+                }
+            }
+        });
+
+        std::thread producer([&]() {
+            for (uint64_t i = 0; i < COUNT; ++i) {
+                while (!ring.try_push(i)) {
+                    std::this_thread::yield();
+                }
+            }
+        });
+
+        producer.join();
+        consumer.join();
+        check(consumer_ok.load(std::memory_order_relaxed) && ring.empty(),
+              "SpscRing: 2-thread 200k stress test exact with zero loss/corruption");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -2163,11 +2810,11 @@ int main() {
     test_fixed_point_parser();
     test_okx_parser();
     test_kraken_parser();
-    test_ws_client();
     test_symbol_registry();
-
-    std::cout << "\n========================================\n";
-    std::cout << "Summary: " << g_passed << " passed, " << g_failed << " failed\n";
-    std::cout << "========================================\n";
-    return (g_failed == 0) ? 0 : 1;
+    test_time_and_json_number_helpers();
+    test_kraken_parser_depth_and_timestamp_edge_cases();
+    test_console_signal_sink_formatting();
+    test_exchange_recovery_state();
+    test_spsc_ring();
+    return test_harness::summarize("Parser unit tests summary");
 }

@@ -2,7 +2,6 @@
 
 #include "domain/order_book.hpp"
 #include <algorithm>
-#include <array>
 #include <cstddef>
 #include <iomanip>
 #include <ios>

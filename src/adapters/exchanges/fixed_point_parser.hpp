@@ -2,87 +2,112 @@
 
 #include "domain/types.hpp"
 #include <charconv>
-#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <system_error>
 
 namespace adapters::exchanges {
 
-    // Parses a decimal string into int64_t scaled by 10^8 with conservative rounding:
-    // Ask -> ceil, Bid -> floor. Rejects zero/underflow unless allow_zero is true.
+    // Parses a non-negative decimal string (and optional [eE][+-]?digits when allow_exponent
+    // is true) into int64_t scaled by 10^8 using exact integer decimal-point shifting and
+    // conservative rounding: Ask -> ceil, Bid -> floor.
+    // Rejects leading signs ('+'/'-'), zero/underflow unless allow_zero is true, and overflow.
     [[nodiscard]] inline std::optional<int64_t> parse_scaled_decimal(
-        std::string_view text, domain::OrderType type, bool allow_zero) noexcept {
-        if (text.empty()) return std::nullopt;
+        std::string_view text,
+        domain::OrderType type,
+        bool allow_zero,
+        bool allow_exponent = false) noexcept {
+        static_assert(domain::PRICE_SCALE == 100'000'000 &&
+                      domain::QTY_SCALE == 100'000'000,
+                      "parse_scaled_decimal assumes 10^8 scale");
+        if (text.empty() || text[0] == '+' || text[0] == '-') return std::nullopt;
+
+        std::string_view mantissa = text;
+        int64_t exp_val = 0;
+        if (const std::size_t exp_pos = text.find_first_of("eE"); exp_pos != std::string_view::npos) {
+            if (!allow_exponent) return std::nullopt;
+            mantissa = text.substr(0, exp_pos);
+            std::string_view exp_sv = text.substr(exp_pos + 1);
+            if (mantissa.empty() || exp_sv.empty()) return std::nullopt;
+
+            bool exp_neg = false;
+            if (exp_sv[0] == '+' || exp_sv[0] == '-') {
+                exp_neg = (exp_sv[0] == '-');
+                exp_sv.remove_prefix(1);
+                if (exp_sv.empty()) return std::nullopt;
+            }
+
+            constexpr int64_t MAX_EXP_ABS = 1'000'000;
+            int64_t exp_abs = 0;
+            for (const char c : exp_sv) {
+                if (c < '0' || c > '9') return std::nullopt;
+                if (exp_abs < MAX_EXP_ABS) {
+                    exp_abs = exp_abs * 10 + (c - '0');
+                    if (exp_abs > MAX_EXP_ABS) exp_abs = MAX_EXP_ABS;
+                }
+            }
+            exp_val = exp_neg ? -exp_abs : exp_abs;
+        }
+
+        // First pass: validate mantissa syntax and locate decimal point
+        int64_t digit_count = 0;
+        int64_t dot_pos = -1;
+        for (const char c : mantissa) {
+            if (c == '.') {
+                if (dot_pos != -1) return std::nullopt;
+                dot_pos = digit_count;
+                continue;
+            }
+            if (c < '0' || c > '9') return std::nullopt;
+            ++digit_count;
+        }
+        if (digit_count == 0) return std::nullopt; // Reject bare "." and ".e5" even when allow_zero is true
+        if (dot_pos == -1) dot_pos = digit_count;
+
+        // Number of mantissa digits placed at or left of the 10^-8 unit position
+        const int64_t scaled_dot = dot_pos + exp_val + 8;
 
         // Max integer part that can safely multiply by PRICE_SCALE and still allow +1 ceil
         constexpr int64_t MAX_INT_PART =
             (std::numeric_limits<int64_t>::max() - domain::PRICE_SCALE) / domain::PRICE_SCALE;
+        constexpr int64_t MAX_SCALED_BEFORE_CEIL =
+            MAX_INT_PART * domain::PRICE_SCALE + (domain::PRICE_SCALE - 1);
 
-        int64_t integer_part = 0;
-        int64_t frac_part = 0;
-        int frac_digits = 0;
-        bool seen_dot = false;
-        bool seen_digit = false;
+        // Second pass: accumulate scaled digits with exact overflow & extra-nonzero tracking
+        int64_t result = 0;
+        int64_t d_idx = 0;
         bool has_extra_nonzero = false;
-
-        for (char c : text) {
-            if (c == '.') {
-                if (seen_dot) return std::nullopt;
-                seen_dot = true;
-                continue;
-            }
-            if (c < '0' || c > '9') return std::nullopt;
-            seen_digit = true;
-
-            const int digit = c - '0';
-            if (!seen_dot) {
-                if (integer_part > (MAX_INT_PART - digit) / 10) return std::nullopt;
-                integer_part = integer_part * 10 + digit;
-            } else if (frac_digits < 8) {
-                frac_part = frac_part * 10 + digit;
-                ++frac_digits;
+        for (const char c : mantissa) {
+            if (c == '.') continue;
+            const int64_t digit = c - '0';
+            if (d_idx < scaled_dot) {
+                if (result > (MAX_SCALED_BEFORE_CEIL - digit) / 10) return std::nullopt;
+                result = result * 10 + digit;
             } else if (digit > 0) {
                 has_extra_nonzero = true;
             }
+            ++d_idx;
         }
 
-        if (!seen_digit) return std::nullopt; // Reject bare "." even when allow_zero is true
-
-        while (frac_digits < 8) {
-            frac_part *= 10;
-            ++frac_digits;
+        if (result > 0 && scaled_dot > digit_count) {
+            const int64_t trailing_zeros = scaled_dot - digit_count;
+            for (int64_t z = 0; z < trailing_zeros; ++z) {
+                if (result > MAX_SCALED_BEFORE_CEIL / 10) return std::nullopt;
+                result *= 10;
+            }
         }
 
-        int64_t result = integer_part * domain::PRICE_SCALE + frac_part;
         if (type == domain::OrderType::Ask && has_extra_nonzero) result += 1;
         if (!allow_zero && result <= 0) return std::nullopt;
         return result;
     }
 
-    [[nodiscard]] inline std::optional<int64_t> parse_scaled_price(
-        std::string_view text, domain::OrderType type) noexcept {
-        return parse_scaled_decimal(text, type, false);
-    }
-
-    [[nodiscard]] inline std::optional<int64_t> parse_scaled_qty(std::string_view text) noexcept {
-        return parse_scaled_decimal(text, domain::OrderType::Bid, false);
-    }
-
-    [[nodiscard]] inline std::optional<int64_t> parse_scaled_qty_allow_zero(
-        std::string_view text) noexcept {
-        return parse_scaled_decimal(text, domain::OrderType::Bid, true);
-    }
-
     [[nodiscard]] constexpr bool is_json_ws(char c) noexcept {
         return c == ' ' || c == '\t' || c == '\n' || c == '\r';
-    }
-
-    [[nodiscard]] constexpr bool has_exponent(std::string_view sv) noexcept {
-        return sv.find_first_of("eE") != std::string_view::npos;
     }
 
     // Distinguishes an explicit zero deletion ("0", "0.0", "0e0") from positive sub-1e-8 dust ("0.000000001", "1e-9").
@@ -129,33 +154,12 @@ namespace adapters::exchanges {
     // Parses a JSON number token (fixed decimal or scientific notation) into a positive fixed-point price.
     [[nodiscard]] inline std::optional<int64_t> parse_numeric_price(
         std::string_view num_tok, domain::OrderType type) noexcept {
-        if (num_tok.empty()) return std::nullopt;
-        if (!has_exponent(num_tok)) return parse_scaled_price(num_tok, type);
-
-        double val = 0.0;
-        const auto [ptr, ec] = std::from_chars(num_tok.data(), num_tok.data() + num_tok.size(), val);
-        if (ec != std::errc{} || ptr != num_tok.data() + num_tok.size() || !std::isfinite(val) || val <= 0.0) {
-            return std::nullopt;
-        }
-        const int64_t fixed = domain::to_fixed_price(val, type);
-        return (fixed > 0) ? std::optional<int64_t>{fixed} : std::nullopt;
+        return parse_scaled_decimal(num_tok, type, false, true);
     }
 
     // Parses a JSON number token (fixed decimal or scientific notation) into a non-negative fixed-point qty.
     [[nodiscard]] inline std::optional<int64_t> parse_numeric_qty(std::string_view num_tok) noexcept {
-        if (num_tok.empty()) return std::nullopt;
-        if (!has_exponent(num_tok)) return parse_scaled_qty_allow_zero(num_tok);
-
-        double val = 0.0;
-        const auto [ptr, ec] = std::from_chars(num_tok.data(), num_tok.data() + num_tok.size(), val);
-        if (ec != std::errc{} || ptr != num_tok.data() + num_tok.size() || !std::isfinite(val) || val < 0.0) {
-            return std::nullopt;
-        }
-        if (val == 0.0) return int64_t{0};
-        const int64_t fixed = domain::to_fixed_qty(val);
-        // Distinguish overflow sentinel (0 for >= 1 satoshi) from sub-1e-8 dust underflow
-        if (fixed == 0 && val * static_cast<double>(domain::QTY_SCALE) >= 1.0) return std::nullopt;
-        return fixed;
+        return parse_scaled_decimal(num_tok, domain::OrderType::Bid, true, true);
     }
 
     // Howard Hinnant's civil-from-days inverse algorithm (days since 1970-01-01).

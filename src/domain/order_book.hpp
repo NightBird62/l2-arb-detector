@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <span>
 #include <type_traits>
 
 namespace domain {
@@ -35,6 +36,20 @@ namespace domain {
         std::array<PriceLevel, BOOK_DEPTH> bids{};
         std::array<PriceLevel, BOOK_DEPTH> asks{};
     };
+
+    // Lightweight non-owning view emitted on the hot path to avoid copying/zero-initializing
+    // a full 1,624-byte OrderBookTick on every frame.
+    struct OrderBookView {
+        ExchangeID exchange{};
+        SymbolID   symbol{};
+        int64_t    local_recv_ts_ns{0};
+        int64_t    exchange_ts_ms{0};
+        std::span<const PriceLevel> bids{};
+        std::span<const PriceLevel> asks{};
+    };
+
+    static_assert(sizeof(OrderBookView) <= 64,
+                  "OrderBookView should fit in one 64-byte cache line");
 
     struct alignas(64) ArbitrageSignal {
         // Header (8 bytes)

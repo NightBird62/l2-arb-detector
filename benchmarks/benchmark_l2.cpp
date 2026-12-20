@@ -74,10 +74,9 @@ int main(int argc, char** argv) {
     cfg.max_exchange_ts_skew_ms = 0;
     engine::ArbitrageEngine<BenchSink> arb_engine(sink, cfg);
 
-    constexpr auto PEER_EXCHANGE =
-        (static_cast<std::size_t>(domain::ExchangeID::OKX) == 0)
-            ? static_cast<domain::ExchangeID>(1)
-            : static_cast<domain::ExchangeID>(0);
+    constexpr auto PEER_EXCHANGE = domain::ExchangeID::Kraken;
+    static_assert(PEER_EXCHANGE != domain::ExchangeID::OKX,
+                  "PEER_EXCHANGE must differ from OKX");
     std::array<bool, domain::SYMBOL_COUNT> peer_seeded{};
 
     int64_t fake_ts_ns = 1'000'000'000;
@@ -86,19 +85,19 @@ int main(int argc, char** argv) {
     // 3. Warm-up (snapshots + cache warm-up + seed peer book)
     for (std::size_t i = 0; i < WARMUP; ++i) {
         fake_ts_ns += 1'000;
-        const auto tick = parser.parse(frames[i], fake_ts_ns);
-        if (!tick) {
+        const auto view = parser.parse_view(frames[i], fake_ts_ns);
+        if (!view) {
             ++skipped_frames;
             continue;
         }
-        const auto sym_idx = static_cast<std::size_t>(tick->symbol);
+        const auto sym_idx = static_cast<std::size_t>(view->symbol);
         if (domain::EXCHANGE_COUNT > 1 && sym_idx < domain::SYMBOL_COUNT && !peer_seeded[sym_idx]) {
-            domain::OrderBookTick peer_tick = *tick;
-            peer_tick.exchange = PEER_EXCHANGE;
-            arb_engine.on_tick(peer_tick);
+            domain::OrderBookView peer_view = *view;
+            peer_view.exchange = PEER_EXCHANGE;
+            arb_engine.on_tick(peer_view);
             peer_seeded[sym_idx] = true;
         }
-        arb_engine.on_tick(*tick);
+        arb_engine.on_tick(*view);
     }
 
     // 4. End-to-end latency measurement (parse + L2 book update + arbitrage evaluation)
@@ -111,13 +110,13 @@ int main(int argc, char** argv) {
         fake_ts_ns += 1'000;
         const auto t0 = std::chrono::steady_clock::now();
 
-        const auto tick = parser.parse(frames[i], fake_ts_ns);
-        if (tick) {
-            arb_engine.on_tick(*tick);
+        const auto view = parser.parse_view(frames[i], fake_ts_ns);
+        if (view) {
+            arb_engine.on_tick(*view);
         }
 
         const auto t1 = std::chrono::steady_clock::now();
-        if (tick) {
+        if (view) {
             latencies_ns.push_back(
                 std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
             ++measured_ticks;
@@ -128,6 +127,10 @@ int main(int argc, char** argv) {
     const auto wall_end = std::chrono::steady_clock::now();
 
     // 5. Statistics
+    if (latencies_ns.empty()) {
+        std::cerr << "No ticks measured\n";
+        return 1;
+    }
     std::sort(latencies_ns.begin(), latencies_ns.end());
     const double wall_sec = std::chrono::duration<double>(wall_end - wall_start).count();
     const double throughput = static_cast<double>(measured_ticks) / wall_sec;
@@ -136,6 +139,7 @@ int main(int argc, char** argv) {
               << "Total frames:    " << frames.size() << '\n'
               << "Measured ticks:  " << measured_ticks << '\n'
               << "Skipped (noop):  " << skipped_frames << '\n'
+              << "Deep skipped:    " << parser.stats().deep_updates_skipped << '\n'
               << "Invalidations:   " << invalidations << '\n'
               << "Arb signals:     " << sink.signals << '\n'
               << "p50:             " << percentile(latencies_ns, 0.50) << " ns ("

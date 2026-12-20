@@ -80,38 +80,6 @@ namespace domain {
 
     namespace detail {
 
-        // Subtract 1024 (1 ULP at 2^62) so double representation stays strictly below INT64_MAX
-        constexpr double MAX_SAFE_SCALED =
-            static_cast<double>(std::numeric_limits<int64_t>::max() - 1024);
-
-        [[nodiscard]] constexpr bool is_valid_non_negative(double val) noexcept {
-            // NaN fails (val == val); infinities are rejected by the upper-bound check
-            return (val == val) && (val >= 0.0);
-        }
-
-        // Scales tolerance to ~4 ULPs of IEEE 754 double precision so binary drift at
-        // BTC-scale prices (e.g. 87654.29 * 10^8) is absorbed while remaining << 0.5 satoshi
-        [[nodiscard]] constexpr double snap_epsilon(double scaled) noexcept {
-            constexpr double min_eps = 1e-7;
-            constexpr double rel_scale = 4.0 * std::numeric_limits<double>::epsilon();
-            const double rel_eps = scaled * rel_scale;
-            const double eps = (rel_eps > min_eps) ? rel_eps : min_eps;
-            return (eps < 0.25) ? eps : 0.0;
-        }
-
-        [[nodiscard]] constexpr int64_t floor_scaled(double scaled) noexcept {
-            if (!is_valid_non_negative(scaled) || scaled >= MAX_SAFE_SCALED) return 0;
-            return static_cast<int64_t>(scaled + snap_epsilon(scaled));
-        }
-
-        [[nodiscard]] constexpr int64_t ceil_scaled(double scaled) noexcept {
-            if (!is_valid_non_negative(scaled) || scaled <= 0.0 || scaled >= MAX_SAFE_SCALED) return 0;
-            const double adjusted = scaled - snap_epsilon(scaled);
-            if (adjusted <= 0.0) return 1;
-            const auto truncated = static_cast<int64_t>(adjusted);
-            return (adjusted > static_cast<double>(truncated)) ? (truncated + 1) : truncated;
-        }
-
         // Checked 128-bit (a * b) / denom for non-negative values; guards against int64_t overflow
         template <bool Ceil>
         [[nodiscard]] constexpr std::optional<int64_t> mul_div(
@@ -142,22 +110,6 @@ namespace domain {
         }
 
     } // namespace detail
-
-    // Conservative price conversion: Ask -> ceil, Bid -> floor
-    [[nodiscard]] constexpr int64_t to_fixed_price(double raw_price, OrderType type) noexcept {
-        const double scaled = raw_price * static_cast<double>(PRICE_SCALE);
-        return (type == OrderType::Ask) ? detail::ceil_scaled(scaled) : detail::floor_scaled(scaled);
-    }
-
-    // Always floor: avoid overestimating available order quantity
-    [[nodiscard]] constexpr int64_t to_fixed_qty(double raw_qty) noexcept {
-        return detail::floor_scaled(raw_qty * static_cast<double>(QTY_SCALE));
-    }
-
-    // Always ceil: avoid underestimating fee costs
-    [[nodiscard]] constexpr int64_t to_fixed_fee_pct(double fee_percent) noexcept {
-        return detail::ceil_scaled((fee_percent / 100.0) * static_cast<double>(FEE_SCALE));
-    }
 
     // Exact integer fee conversion from basis points (1 bps = 0.01% = 10,000 at FEE_SCALE = 10^8)
     [[nodiscard]] constexpr int64_t bps_to_fixed_fee(int64_t bps) noexcept {

@@ -2,6 +2,7 @@
 
 #include "domain/types.hpp"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstddef>
@@ -35,8 +36,11 @@ namespace adapters::network {
 
     class ExchangeRecoveryState {
     public:
-        explicit ExchangeRecoveryState(std::ostream& log = std::cerr) noexcept
-            : log_(log) {}
+        explicit ExchangeRecoveryState(
+            std::ostream& log = std::cerr,
+            std::chrono::milliseconds quarantine_duration = SYMBOL_QUARANTINE_DURATION) noexcept
+            : log_(log)
+            , quarantine_duration_(std::max(quarantine_duration, std::chrono::milliseconds{1})) {}
 
         void reset_all() noexcept {
             symbols_.fill({});
@@ -101,10 +105,14 @@ namespace adapters::network {
             }
 
             s.quarantined = true;
-            s.quarantined_until = now + SYMBOL_QUARANTINE_DURATION;
-            log_ << "[main] Quarantining " << sym_name << " on " << ex_name
-                 << " for " << SYMBOL_QUARANTINE_DURATION.count()
-                 << "s after " << s.consecutive_failures
+            s.quarantined_until = now + quarantine_duration_;
+            log_ << "[main] Quarantining " << sym_name << " on " << ex_name << " for ";
+            if ((quarantine_duration_.count() % 1000) == 0) {
+                log_ << (quarantine_duration_.count() / 1000) << "s";
+            } else {
+                log_ << quarantine_duration_.count() << "ms";
+            }
+            log_ << " after " << s.consecutive_failures
                  << " consecutive snapshot failures\n";
             return RecoveryAction::Quarantine;
         }
@@ -126,6 +134,7 @@ namespace adapters::network {
 
     private:
         std::ostream& log_;
+        std::chrono::milliseconds quarantine_duration_{SYMBOL_QUARANTINE_DURATION};
         std::array<SymbolRecoveryState, domain::SYMBOL_COUNT> symbols_{};
     };
 

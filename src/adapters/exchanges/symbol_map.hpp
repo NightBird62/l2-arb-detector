@@ -15,22 +15,71 @@ namespace adapters::exchanges {
         std::string_view slash; // e.g. "BTC/EUR" (Kraken)
     };
 
-    inline constexpr auto SYMBOL_TABLE = std::to_array<SymbolNames>({
-        { domain::SymbolID::BTCEUR,   "BTC-EUR",   "BTC/EUR"   },
-        { domain::SymbolID::ETHEUR,   "ETH-EUR",   "ETH/EUR"   },
-        { domain::SymbolID::SOLEUR,   "SOL-EUR",   "SOL/EUR"   },
-        { domain::SymbolID::BTCUSDC,  "BTC-USDC",  "BTC/USDC"  },
-        { domain::SymbolID::ETHUSDC,  "ETH-USDC",  "ETH/USDC"  },
-        { domain::SymbolID::SOLUSDC,  "SOL-USDC",  "SOL/USDC"  },
-        { domain::SymbolID::XRPEUR,   "XRP-EUR",   "XRP/EUR"   },
-        { domain::SymbolID::XRPUSDC,  "XRP-USDC",  "XRP/USDC"  },
-        { domain::SymbolID::LINKEUR,  "LINK-EUR",  "LINK/EUR"  },
-        { domain::SymbolID::LINKUSDC, "LINK-USDC", "LINK/USDC" },
-        { domain::SymbolID::ADAEUR,   "ADA-EUR",   "ADA/EUR"   },
-        { domain::SymbolID::ADAUSDC,  "ADA-USDC",  "ADA/USDC"  },
-        { domain::SymbolID::SUIEUR,   "SUI-EUR",   "SUI/EUR"   },
-        { domain::SymbolID::ARBEUR,   "ARB-EUR",   "ARB/EUR"   }
-    });
+    namespace detail {
+
+        struct FixedSymbolStr {
+            static constexpr std::size_t MAX_LEN = 16;
+            std::array<char, MAX_LEN> data{};
+            std::size_t len{0};
+
+            [[nodiscard]] constexpr std::string_view view() const noexcept {
+                return std::string_view{data.data(), len};
+            }
+        };
+
+        [[nodiscard]] constexpr bool canonical_symbol_valid(std::string_view dash) noexcept {
+            if (dash.empty() || dash.size() > FixedSymbolStr::MAX_LEN) return false;
+            bool has_dash = false;
+            for (const char c : dash) {
+                if (c == '-') has_dash = true;
+            }
+            return has_dash;
+        }
+
+        [[nodiscard]] constexpr FixedSymbolStr dash_to_slash(std::string_view dash) noexcept {
+            FixedSymbolStr out{};
+            out.len = dash.size();
+            for (std::size_t i = 0; i < dash.size(); ++i) {
+                out.data[i] = (dash[i] == '-') ? '/' : dash[i];
+            }
+            return out;
+        }
+
+        inline constexpr std::array<std::string_view, domain::SYMBOL_COUNT> DASH_NAMES{
+#define X(id, name) name,
+            DOMAIN_SYMBOL_LIST(X)
+#undef X
+        };
+
+        inline constexpr auto SLASH_STORAGE = []() constexpr {
+            std::array<FixedSymbolStr, domain::SYMBOL_COUNT> out{};
+            for (std::size_t i = 0; i < domain::SYMBOL_COUNT; ++i) {
+                out[i] = dash_to_slash(DASH_NAMES[i]);
+            }
+            return out;
+        }();
+
+        static_assert([]() constexpr {
+            for (std::size_t i = 0; i < domain::SYMBOL_COUNT; ++i) {
+                if (!canonical_symbol_valid(DASH_NAMES[i])) return false;
+            }
+            return true;
+        }(), "Every canonical symbol in DOMAIN_SYMBOL_LIST must fit FixedSymbolStr and contain '-'");
+
+    } // namespace detail
+
+    // Derived directly from DOMAIN_SYMBOL_LIST so canonical pairs have a single source of truth.
+    inline constexpr auto SYMBOL_TABLE = []() constexpr {
+        std::array<SymbolNames, domain::SYMBOL_COUNT> table{};
+        for (std::size_t i = 0; i < domain::SYMBOL_COUNT; ++i) {
+            table[i] = SymbolNames{
+                static_cast<domain::SymbolID>(i),
+                detail::DASH_NAMES[i],
+                detail::SLASH_STORAGE[i].view()
+            };
+        }
+        return table;
+    }();
 
     static_assert(SYMBOL_TABLE.size() == domain::SYMBOL_COUNT,
                   "SYMBOL_TABLE must map every domain::SymbolID");

@@ -1,5 +1,4 @@
-#include "adapters/console/signal_printer.hpp"
-#include "adapters/network/stream_recovery.hpp"
+#include "test_harness.hpp"
 #include "app/cli.hpp"
 #include "domain/order_book.hpp"
 #include "domain/ports.hpp"
@@ -8,12 +7,9 @@
 #include "engine/book_walk.hpp"
 #include "engine/config.hpp"
 
-#include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <fstream>
 #include <initializer_list>
-#include <iomanip>
 #include <iostream>
 #include <limits>
 #include <sstream>
@@ -23,33 +19,8 @@
 
 namespace {
 
-int g_passed = 0;
-int g_failed = 0;
-
-void check(bool cond, const char* name, const std::string& detail = "") {
-    if (cond) {
-        ++g_passed;
-        std::cout << "[PASS] " << name << '\n';
-    } else {
-        ++g_failed;
-        std::cout << "[FAIL] " << name;
-        if (!detail.empty()) {
-            std::cout << " -- " << detail;
-        }
-        std::cout << '\n';
-    }
-}
-
-template <typename T>
-void check_eq(T actual, T expected, const char* name) {
-    if (actual == expected) {
-        check(true, name);
-    } else {
-        std::ostringstream oss;
-        oss << "expected=" << expected << ", actual=" << actual;
-        check(false, name, oss.str());
-    }
-}
+using test_harness::check;
+using test_harness::check_eq;
 
 domain::OrderBookTick make_ask_book(
     domain::ExchangeID exchange,
@@ -401,7 +372,8 @@ void test_max_notional_clipping() {
         }
     }
 
-    // Multi-level clipping: L0 takes 1.0 @ 100.10 eff (= 100.10), L1 @ 101.101 eff clipped to remaining 49.90
+    // Multi-level clipping (raw pre-fee notional cap):
+    // L0 takes 1.0 @ 100.00 raw (= 100.00), L1 @ 101.00 raw clipped to remaining 50.00 raw
     {
         const auto buy_book = make_ask_book(
             ExchangeID::OKX, SymbolID::SOLEUR,
@@ -416,22 +388,68 @@ void test_max_notional_clipping() {
             });
 
         engine::EngineConfig cfg{};
-        cfg.max_notional_quote = 150 * PRICE_SCALE; // 150 EUR cap
+        cfg.max_notional_quote = 150 * PRICE_SCALE; // 150 EUR raw pre-fee cap
         const int64_t buy_fee = bps_to_fixed_fee(10); // 100->100.10, 101->101.101
 
         const auto sig = engine::evaluate_pair(buy_book, sell_book, buy_fee, 0, cfg, 1, 0, 0);
         check(sig.has_value(), "multi-level max_notional_quote clipping produces signal");
         if (sig) {
-            // Remaining after L0: (150 - 100.10) * 10^16 = 49.90 * 10^16
-            // max_slice on L1 = floor(49.90 * 10^16 / 10'110'100'000) = 49'356'584
+            // Remaining raw after L0: (150 - 100) * 10^16 = 50 * 10^16
+            // max_slice on L1 = floor(50 * 10^16 / (101 * 10^8)) = 49'504'950
+            // raw_buy = 100 + 101 * 0.49504950 = 149.99999950 <= 150.00
+            // fee-inclusive buy_notional_quote = 100.10 + 101.101 * 0.49504950 = 150.14999950 (ceiled)
             check_eq(static_cast<int>(sig->buy_levels_used), 2, "multi-level clip buy_levels_used == 2");
             check_eq(static_cast<int>(sig->sell_levels_used), 1, "multi-level clip sell_levels_used == 1");
-            check_eq(sig->target_qty, int64_t{149'356'584}, "multi-level clipped target_qty exact");
-            check(sig->buy_notional_quote <= cfg.max_notional_quote,
-                  "multi-level clipped buy_notional_quote <= max_notional_quote");
-            check(sig->buy_notional_quote >= cfg.max_notional_quote - 102,
-                  "multi-level clipped buy_notional_quote tightly approaches cap");
+            check_eq(sig->target_qty, int64_t{149'504'950}, "multi-level clipped target_qty exact");
+            const domain::uint128_t l0_raw =
+                static_cast<domain::uint128_t>(100 * PRICE_SCALE) * static_cast<domain::uint128_t>(QTY_SCALE);
+            const domain::uint128_t l1_raw =
+                static_cast<domain::uint128_t>(101 * PRICE_SCALE) * static_cast<domain::uint128_t>(49'504'950);
+            const auto actual_raw = domain::div_u128_floor(l0_raw + l1_raw, QTY_SCALE);
+            check(actual_raw.has_value() && *actual_raw <= cfg.max_notional_quote,
+                  "multi-level clipped raw buy notional <= max_notional_quote");
+            check_eq(sig->buy_notional_quote, int64_t{15'014'999'950},
+                     "multi-level clipped fee-inclusive buy_notional_quote == 150.14999950");
         }
+    }
+
+    // Equal and close min/max notional bounds with non-zero buy_fee_rate (regression for fee-basis mismatch)
+    {
+        const auto buy_book = make_ask_book(
+            ExchangeID::OKX, SymbolID::SOLEUR, {{100 * PRICE_SCALE, 5 * QTY_SCALE}});
+        const auto sell_book = make_bid_book(
+            ExchangeID::Kraken, SymbolID::SOLEUR, {{105 * PRICE_SCALE, 5 * QTY_SCALE}});
+
+        engine::EngineConfig eq_cfg{};
+        eq_cfg.min_notional_quote = 100 * PRICE_SCALE;
+        eq_cfg.max_notional_quote = 100 * PRICE_SCALE;
+        const auto sig_10 = engine::evaluate_pair(
+            buy_book, sell_book, bps_to_fixed_fee(10), 0, eq_cfg, 1, 0, 0);
+        check(sig_10.has_value(),
+              "equal min/max notional (100/100) emits signal with 10 bps buy fee");
+        if (sig_10) {
+            check_eq(sig_10->target_qty, int64_t{1 * QTY_SCALE},
+                     "equal min/max notional (100/100, 10bps) fills exact 1.0");
+            check_eq(sig_10->buy_notional_quote, int64_t{10'010'000'000},
+                     "equal min/max notional reports fee-inclusive cost 100.10");
+        }
+
+        const auto sig_25 = engine::evaluate_pair(
+            buy_book, sell_book, bps_to_fixed_fee(25), 0, eq_cfg, 1, 0, 0);
+        check(sig_25.has_value(),
+              "equal min/max notional (100/100) emits signal with 25 bps buy fee");
+        if (sig_25) {
+            check_eq(sig_25->buy_notional_quote, int64_t{10'025'000'000},
+                     "equal min/max notional (25bps) reports fee-inclusive cost 100.25");
+        }
+
+        engine::EngineConfig close_cfg{};
+        close_cfg.min_notional_quote = 100 * PRICE_SCALE;
+        close_cfg.max_notional_quote = 10'005'000'000; // 100.05 (< 100.25 fee-inclusive)
+        const auto sig_close = engine::evaluate_pair(
+            buy_book, sell_book, bps_to_fixed_fee(25), 0, close_cfg, 1, 0, 0);
+        check(sig_close.has_value(),
+              "close min/max notional (100/100.05) emits signal with 25 bps buy fee");
     }
 
     // max_notional_quote so small that max_slice == 0 -> returns nullopt cleanly
@@ -863,6 +881,121 @@ void test_engine_quiet_symbol_liveness_vs_dead_exchange() {
         check_eq(sink.signals.size(), std::size_t{0},
                  "dead exchange (9s since any Kraken tick > 2s) suppresses ARB-EUR signal");
     }
+
+    // Case C: on_exchange_activity keeps quiet exchange alive across >2s intervals
+    {
+        RecordingSink sink;
+        engine::ArbitrageEngine<RecordingSink> eng(sink, cfg);
+
+        eng.on_tick(make_full_book(
+            ExchangeID::Kraken, SymbolID::ARBEUR,
+            {{105 * PRICE_SCALE, 2 * QTY_SCALE}},
+            {{106 * PRICE_SCALE, 2 * QTY_SCALE}},
+            1'000'000'000));
+
+        // Heartbeat / pong activity at t = 9.5s keeps Kraken alive at t = 10s
+        eng.on_exchange_activity(ExchangeID::Kraken, 9'500'000'000);
+        // Out-of-order older activity and invalid arguments must be safe no-ops
+        eng.on_exchange_activity(ExchangeID::Kraken, 2'000'000'000);
+        eng.on_exchange_activity(ExchangeID::Kraken, 0);
+        eng.on_exchange_activity(ExchangeID::Kraken, -5);
+        eng.on_exchange_activity(ExchangeID::Count, 100'000'000'000);
+
+        eng.on_tick(make_full_book(
+            ExchangeID::OKX, SymbolID::ARBEUR,
+            {{99 * PRICE_SCALE, 2 * QTY_SCALE}},
+            {{100 * PRICE_SCALE, 2 * QTY_SCALE}},
+            10'000'000'000));
+
+        check_eq(sink.signals.size(), std::size_t{1},
+                 "on_exchange_activity keeps quiet Kraken alive past 2s staleness window");
+
+        // After invalidate_exchange, activity alone does not re-validate cleared symbol slots
+        eng.invalidate_exchange(ExchangeID::Kraken);
+        eng.on_exchange_activity(ExchangeID::Kraken, 12'000'000'000);
+        eng.on_tick(make_full_book(
+            ExchangeID::OKX, SymbolID::ARBEUR,
+            {{99 * PRICE_SCALE, 2 * QTY_SCALE}},
+            {{100 * PRICE_SCALE, 2 * QTY_SCALE}},
+            12'500'000'000));
+        check_eq(sink.signals.size(), std::size_t{1},
+                 "on_exchange_activity does not re-validate invalidated symbol slots");
+    }
+
+    // Case D: Symmetric max_exchange_staleness_ns rejects delayed older tick after newer peer tick
+    {
+        RecordingSink sink;
+        engine::ArbitrageEngine<RecordingSink> eng(sink, cfg);
+
+        eng.on_tick(make_full_book(
+            ExchangeID::Kraken, SymbolID::ARBEUR,
+            {{105 * PRICE_SCALE, 2 * QTY_SCALE}},
+            {{106 * PRICE_SCALE, 2 * QTY_SCALE}},
+            10'000'000'000));
+
+        // Delayed OKX tick at t = 5s (|5s - 10s| = 5s > 2s) -> suppressed
+        eng.on_tick(make_full_book(
+            ExchangeID::OKX, SymbolID::ARBEUR,
+            {{99 * PRICE_SCALE, 2 * QTY_SCALE}},
+            {{100 * PRICE_SCALE, 2 * QTY_SCALE}},
+            5'000'000'000));
+        check_eq(sink.signals.size(), std::size_t{0},
+                 "symmetric max_exchange_staleness_ns suppresses older tick (|5s - 10s| = 5s > 2s)");
+
+        // OKX tick at t = 8.5s (|8.5s - 10s| = 1.5s <= 2s) -> emits
+        eng.on_tick(make_full_book(
+            ExchangeID::OKX, SymbolID::ARBEUR,
+            {{99 * PRICE_SCALE, 2 * QTY_SCALE}},
+            {{100 * PRICE_SCALE, 2 * QTY_SCALE}},
+            8'500'000'000));
+        check_eq(sink.signals.size(), std::size_t{1},
+                 "symmetric max_exchange_staleness_ns emits within window (|8.5s - 10s| = 1.5s <= 2s)");
+    }
+
+    // Case E: Shrinking depth regression (active-level partial memcpy must not read stale tail levels)
+    {
+        RecordingSink sink;
+        engine::ArbitrageEngine<RecordingSink> eng(sink, cfg);
+
+        eng.on_tick(make_full_book(
+            ExchangeID::Kraken, SymbolID::SOLEUR,
+            {{105 * PRICE_SCALE, 5 * QTY_SCALE}},
+            {{106 * PRICE_SCALE, 5 * QTY_SCALE}},
+            1'000'000'000));
+
+        eng.on_tick(make_full_book(
+            ExchangeID::OKX, SymbolID::SOLEUR,
+            {{99 * PRICE_SCALE, 1 * QTY_SCALE}},
+            {{100 * PRICE_SCALE, 1 * QTY_SCALE},
+             {101 * PRICE_SCALE, 1 * QTY_SCALE},
+             {102 * PRICE_SCALE, 1 * QTY_SCALE}},
+            1'100'000'000));
+
+        check_eq(sink.signals.size(), std::size_t{1},
+                 "shrinking depth: initial 3-level OKX book emits signal");
+        if (sink.signals.size() >= 1) {
+            check_eq(static_cast<int>(sink.signals[0].buy_levels_used), 3,
+                     "shrinking depth: initial walk uses 3 ask levels");
+            check_eq(sink.signals[0].target_qty, int64_t{3} * QTY_SCALE,
+                     "shrinking depth: initial target_qty == 3.0");
+        }
+
+        // Newer OKX tick shrinks ask_count from 3 to 1; slot.tick.asks[1..2] retain stale bytes
+        eng.on_tick(make_full_book(
+            ExchangeID::OKX, SymbolID::SOLEUR,
+            {{99 * PRICE_SCALE, 1 * QTY_SCALE}},
+            {{100 * PRICE_SCALE, 1 * QTY_SCALE}},
+            1'200'000'000));
+
+        check_eq(sink.signals.size(), std::size_t{2},
+                 "shrinking depth: shrunk 1-level OKX book emits signal");
+        if (sink.signals.size() >= 2) {
+            check_eq(static_cast<int>(sink.signals[1].buy_levels_used), 1,
+                     "shrinking depth: shrunk walk uses only 1 ask level (ignores stale tail)");
+            check_eq(sink.signals[1].target_qty, int64_t{1} * QTY_SCALE,
+                     "shrinking depth: shrunk target_qty == 1.0");
+        }
+    }
 }
 
 // 13. Optional max_symbol_staleness_ns and max_exchange_ts_skew_ms
@@ -939,18 +1072,72 @@ void test_engine_optional_symbol_staleness_and_ts_skew() {
                  "exchange_ts_diff_ms == 350 when Kraken ts > OKX ts");
     }
 
-    // Unavailable exchange_ts_ms (0) on one side -> exchange_ts_diff_ms == 0, passes skew guard
+    // Fail-closed: when max_exchange_ts_skew_ms > 0, missing exchange_ts_ms (0) on either/both sides MUST reject
     eng.on_tick(make_full_book(
         ExchangeID::OKX, SymbolID::ETHEUR,
         {{1999 * PRICE_SCALE, 2 * QTY_SCALE}},
         {{2000 * PRICE_SCALE, 2 * QTY_SCALE}},
         5'400'000'000, /*exchange_ts_ms=*/0));
-    check_eq(sink.signals.size(), std::size_t{3},
-             "unavailable exchange_ts_ms == 0 passes skew guard");
-    if (sink.signals.size() == 3) {
-        check_eq(sink.signals[2].exchange_ts_diff_ms, int32_t{0},
-                 "exchange_ts_diff_ms == 0 when one timestamp unavailable");
+    check_eq(sink.signals.size(), std::size_t{2},
+             "max_exchange_ts_skew_ms > 0 fails closed when triggering tick has exchange_ts_ms == 0");
+
+    eng.on_tick(make_full_book(
+        ExchangeID::Kraken, SymbolID::ETHEUR,
+        {{2020 * PRICE_SCALE, 2 * QTY_SCALE}},
+        {{2021 * PRICE_SCALE, 2 * QTY_SCALE}},
+        5'500'000'000, /*exchange_ts_ms=*/200'800));
+    check_eq(sink.signals.size(), std::size_t{2},
+             "max_exchange_ts_skew_ms > 0 fails closed when peer slot has exchange_ts_ms == 0");
+
+    eng.on_tick(make_full_book(
+        ExchangeID::Kraken, SymbolID::ETHEUR,
+        {{2020 * PRICE_SCALE, 2 * QTY_SCALE}},
+        {{2021 * PRICE_SCALE, 2 * QTY_SCALE}},
+        5'600'000'000, /*exchange_ts_ms=*/0));
+    eng.on_tick(make_full_book(
+        ExchangeID::OKX, SymbolID::ETHEUR,
+        {{1999 * PRICE_SCALE, 2 * QTY_SCALE}},
+        {{2000 * PRICE_SCALE, 2 * QTY_SCALE}},
+        5'700'000'000, /*exchange_ts_ms=*/0));
+    check_eq(sink.signals.size(), std::size_t{2},
+             "max_exchange_ts_skew_ms > 0 fails closed when both sides have exchange_ts_ms == 0");
+
+    // When max_exchange_ts_skew_ms == 0 (disabled), unavailable exchange_ts_ms == 0 still emits
+    {
+        RecordingSink disabled_sink;
+        engine::EngineConfig disabled_cfg{};
+        disabled_cfg.taker_fee_bps = {};
+        disabled_cfg.min_net_spread_bps = 10;
+        disabled_cfg.signal_cooldown_ns = 0;
+        disabled_cfg.max_exchange_ts_skew_ms = 0;
+        engine::ArbitrageEngine<RecordingSink> disabled_eng(disabled_sink, disabled_cfg);
+        disabled_eng.on_tick(make_full_book(
+            ExchangeID::Kraken, SymbolID::ETHEUR,
+            {{2020 * PRICE_SCALE, 2 * QTY_SCALE}},
+            {{2021 * PRICE_SCALE, 2 * QTY_SCALE}},
+            1'000'000'000, /*exchange_ts_ms=*/0));
+        disabled_eng.on_tick(make_full_book(
+            ExchangeID::OKX, SymbolID::ETHEUR,
+            {{1999 * PRICE_SCALE, 2 * QTY_SCALE}},
+            {{2000 * PRICE_SCALE, 2 * QTY_SCALE}},
+            1'100'000'000, /*exchange_ts_ms=*/0));
+        check_eq(disabled_sink.signals.size(), std::size_t{1},
+                 "max_exchange_ts_skew_ms == 0 allows exchange_ts_ms == 0");
     }
+
+    // Fresh per-symbol quote within max_symbol_staleness_ns (3s) emits cleanly
+    eng.on_tick(make_full_book(
+        ExchangeID::Kraken, SymbolID::ARBEUR,
+        {{105 * PRICE_SCALE, 2 * QTY_SCALE}},
+        {{106 * PRICE_SCALE, 2 * QTY_SCALE}},
+        5'800'000'000, /*exchange_ts_ms=*/300'000));
+    eng.on_tick(make_full_book(
+        ExchangeID::OKX, SymbolID::ARBEUR,
+        {{99 * PRICE_SCALE, 2 * QTY_SCALE}},
+        {{100 * PRICE_SCALE, 2 * QTY_SCALE}},
+        6'000'000'000, /*exchange_ts_ms=*/300'100));
+    check_eq(sink.signals.size(), std::size_t{3},
+             "fresh ARBEUR within max_symbol_staleness_ns and max_exchange_ts_skew_ms emits");
 }
 
 // 14. Cooldown, spread-spike early re-emit, and anti-flicker
@@ -1067,6 +1254,62 @@ void test_engine_cooldown_reemit_and_antiflicker() {
             check_eq(sym_sink.signals[0].book_staleness_ns, int64_t{800'000'000},
                      "book_staleness_ns is symmetric |t1 - t2| == 800ms");
         }
+    }
+
+    // Out-of-order spread-spike re-emit must not move cd.last_emit_ts_ns backwards
+    {
+        RecordingSink ooo_sink;
+        engine::EngineConfig ooo_cfg{};
+        ooo_cfg.taker_fee_bps = {};
+        ooo_cfg.min_net_spread_bps = 10;
+        ooo_cfg.signal_cooldown_ns = 2'000'000'000;
+        ooo_cfg.cooldown_reemit_delta_bps = 10;
+        ooo_cfg.max_exchange_staleness_ns = 2'000'000'000;
+        engine::ArbitrageEngine<RecordingSink> ooo_eng(ooo_sink, ooo_cfg);
+
+        // Seed Kraken at t=8.5s, then OKX at t=10.0s -> emits #1 (50 bps, last_emit_ts_ns = 10.0s)
+        ooo_eng.on_tick(make_full_book(
+            ExchangeID::Kraken, SymbolID::ETHEUR,
+            {{2010 * PRICE_SCALE, 2 * QTY_SCALE}},
+            {{2011 * PRICE_SCALE, 2 * QTY_SCALE}},
+            8'500'000'000));
+        ooo_eng.on_tick(make_full_book(
+            ExchangeID::OKX, SymbolID::ETHEUR,
+            {{1999 * PRICE_SCALE, 2 * QTY_SCALE}},
+            {{2000 * PRICE_SCALE, 2 * QTY_SCALE}},
+            10'000'000'000));
+        check_eq(ooo_sink.signals.size(), std::size_t{1}, "ooo cooldown: initial signal emits (#1)");
+
+        // Out-of-order Kraken tick at t=9.0s (> 8.5s slot ts, |9.0s - 10.0s| = 1.0s <= 2s) spikes spread to 200 bps
+        ooo_eng.on_tick(make_full_book(
+            ExchangeID::Kraken, SymbolID::ETHEUR,
+            {{2040 * PRICE_SCALE, 2 * QTY_SCALE}},
+            {{2041 * PRICE_SCALE, 2 * QTY_SCALE}},
+            9'000'000'000));
+        check_eq(ooo_sink.signals.size(), std::size_t{2},
+                 "ooo cooldown: spread spike triggers re-emit (#2) without lowering last_emit_ts_ns");
+
+        // At t=11.5s: 1.5s < 2s since t=10.0s (even though 2.5s >= 2s since t=9.0s) -> must stay suppressed
+        ooo_eng.on_tick(make_full_book(
+            ExchangeID::OKX, SymbolID::ETHEUR,
+            {{1999 * PRICE_SCALE, 2 * QTY_SCALE}},
+            {{2000 * PRICE_SCALE, 2 * QTY_SCALE}},
+            11'500'000'000));
+        check_eq(ooo_sink.signals.size(), std::size_t{2},
+                 "ooo cooldown: last_emit_ts_ns did not regress to 9.0s (suppressed at 11.5s)");
+
+        // Keep Kraken exchange-level liveness fresh at t=11.0s (e.g. heartbeat) so t=12.0s tests
+        // monotonic cooldown (last_emit_ts_ns == 10.0s) rather than exchange staleness (9.0s vs 12.0s)
+        ooo_eng.on_exchange_activity(ExchangeID::Kraken, 11'000'000'000);
+
+        // At t=12.0s: 2.0s >= 2s since t=10.0s -> emits #3
+        ooo_eng.on_tick(make_full_book(
+            ExchangeID::OKX, SymbolID::ETHEUR,
+            {{1999 * PRICE_SCALE, 2 * QTY_SCALE}},
+            {{2000 * PRICE_SCALE, 2 * QTY_SCALE}},
+            12'000'000'000));
+        check_eq(ooo_sink.signals.size(), std::size_t{3},
+                 "ooo cooldown: emits #3 once 2.0s elapsed since monotonic 10.0s");
     }
 }
 
@@ -1234,6 +1477,54 @@ void test_engine_adversarial_malformed_and_out_of_order_ticks() {
             {{2000 * PRICE_SCALE, 2 * QTY_SCALE}},
             15'500'000'000));
         check_eq(sink.signals.size(), std::size_t{7}, "asks[0].qty <= 0 invalidates previously valid slot");
+
+        // Deeper-level validation (levels 1..count-1): non-positive price/qty & strict monotonicity
+        auto check_bad_deep_level = [&](std::initializer_list<PriceLevel> bad_bids,
+                                        std::initializer_list<PriceLevel> bad_asks,
+                                        int64_t base_ts,
+                                        const char* label) {
+            eng.on_tick(make_full_book(
+                ExchangeID::Kraken, SymbolID::ETHEUR,
+                {{2020 * PRICE_SCALE, 2 * QTY_SCALE}},
+                {{2021 * PRICE_SCALE, 2 * QTY_SCALE}},
+                base_ts));
+            const std::size_t count_after_reseed = sink.signals.size();
+            eng.on_tick(make_full_book(
+                ExchangeID::Kraken, SymbolID::ETHEUR,
+                bad_bids, bad_asks,
+                base_ts + 100'000'000));
+            eng.on_tick(make_full_book(
+                ExchangeID::OKX, SymbolID::ETHEUR,
+                {{1999 * PRICE_SCALE, 2 * QTY_SCALE}},
+                {{2000 * PRICE_SCALE, 2 * QTY_SCALE}},
+                base_ts + 1'200'000'000));
+            check_eq(sink.signals.size(), count_after_reseed, label);
+        };
+
+        check_bad_deep_level(
+            {{2020 * PRICE_SCALE, 2 * QTY_SCALE}, {0, QTY_SCALE}},
+            {{2021 * PRICE_SCALE, 2 * QTY_SCALE}},
+            17'000'000'000, "bids[1].price <= 0 invalidates slot");
+        check_bad_deep_level(
+            {{2020 * PRICE_SCALE, 2 * QTY_SCALE}},
+            {{2021 * PRICE_SCALE, 2 * QTY_SCALE}, {-1, QTY_SCALE}},
+            19'000'000'000, "asks[1].price <= 0 invalidates slot");
+        check_bad_deep_level(
+            {{2020 * PRICE_SCALE, 2 * QTY_SCALE}, {2019 * PRICE_SCALE, 0}},
+            {{2021 * PRICE_SCALE, 2 * QTY_SCALE}},
+            21'000'000'000, "bids[1].qty <= 0 invalidates slot");
+        check_bad_deep_level(
+            {{2020 * PRICE_SCALE, 2 * QTY_SCALE}},
+            {{2021 * PRICE_SCALE, 2 * QTY_SCALE}, {2022 * PRICE_SCALE, -5}},
+            23'000'000'000, "asks[1].qty <= 0 invalidates slot");
+        check_bad_deep_level(
+            {{2020 * PRICE_SCALE, 2 * QTY_SCALE}, {2020 * PRICE_SCALE, QTY_SCALE}},
+            {{2021 * PRICE_SCALE, 2 * QTY_SCALE}},
+            25'000'000'000, "non-strictly-descending bids[1].price >= bids[0].price invalidates slot");
+        check_bad_deep_level(
+            {{2020 * PRICE_SCALE, 2 * QTY_SCALE}},
+            {{2021 * PRICE_SCALE, 2 * QTY_SCALE}, {2021 * PRICE_SCALE, QTY_SCALE}},
+            27'000'000'000, "non-strictly-ascending asks[1].price <= asks[0].price invalidates slot");
     }
 
     // Invalid negative taker_fee_bps in EngineConfig fails closed for affected exchange only
@@ -1305,99 +1596,6 @@ void test_engine_cross_symbol_isolation() {
              "cross-symbol ticks (BTCEUR vs ETHEUR) never match across symbols");
 }
 
-// 17. ConsoleSignalSink formatting & stream state preservation
-void test_console_signal_sink_formatting() {
-    using namespace domain;
-    std::cout << "\n--- Increment 4: ConsoleSignalSink Formatting ---\n";
-
-    std::ostringstream oss;
-    adapters::console::ConsoleSignalSink sink(oss);
-
-    ArbitrageSignal sig{};
-    sig.symbol               = SymbolID::ETHEUR;
-    sig.buy_exchange         = ExchangeID::OKX;
-    sig.sell_exchange        = ExchangeID::Kraken;
-    sig.buy_levels_used      = 2;
-    sig.sell_levels_used     = 3;
-    sig.detected_ts_ns       = 1'000'000'000;
-    sig.book_staleness_ns    = 4'500'000; // 4 ms
-    sig.target_qty           = 125'000'000; // 1.25
-    sig.top_ask_price        = 2000 * PRICE_SCALE;
-    sig.top_bid_price        = 2020 * PRICE_SCALE;
-    sig.vwap_buy_price       = 200'112'345'678; // 2001.12345678
-    sig.vwap_sell_price      = 201'950'000'000; // 2019.50
-    sig.effective_buy_price  = 200'312'458'024; // 2003.12458024
-    sig.effective_sell_price = 201'445'125'000; // 2014.45125
-    sig.buy_notional_quote   = 250'390'572'530; // 2503.9057253
-    sig.net_profit_quote     = 1'415'833'720; // 14.1583372
-    sig.gross_spread_bps     = 91;
-    sig.net_spread_bps       = 56;
-    sig.exchange_ts_diff_ms  = 17;
-
-    static_assert(noexcept(sink.on_signal(sig)), "ConsoleSignalSink::on_signal must be noexcept");
-
-    // Mutate stream format state before on_signal and confirm full restoration
-    oss << std::hex << std::showbase << std::setfill('0') << std::setprecision(3);
-    const auto saved_flags = oss.flags();
-    const auto saved_prec  = oss.precision();
-    const auto saved_fill  = oss.fill();
-
-    const bool accepted = sink.on_signal(sig);
-    check(accepted, "ConsoleSignalSink::on_signal returns true on success");
-
-    check(oss.flags() == saved_flags, "ConsoleSignalSink preserves ostream flags");
-    check_eq(oss.precision(), saved_prec, "ConsoleSignalSink preserves ostream precision");
-    check_eq(oss.fill(), saved_fill, "ConsoleSignalSink preserves ostream fill char");
-
-    const std::string rendered = oss.str();
-    const std::string expected =
-        "[ARB] ETH-EUR BUY OKX -> SELL Kraken"
-        " | qty=1.25 (L2/L3)"
-        " | top=2000.00/2020.00 vwap=2001.12345678/2019.50 eff=2003.12458024/2014.45125"
-        " | gross_bps=91 net_bps=56"
-        " | notional=2503.9057253 net_profit=14.1583372"
-        " | stale_ms=4 ex_ts_diff_ms=17\n";
-    check(rendered == expected, "ConsoleSignalSink renders exact fixed-point line",
-          "got: " + rendered);
-
-    // Stream exception safety: failbit/badbit throwing returns false cleanly instead of terminating
-    {
-        std::ofstream failing_stream;
-        failing_stream.exceptions(std::ios::badbit | std::ios::failbit);
-        adapters::console::ConsoleSignalSink failing_sink(failing_stream);
-        check(!failing_sink.on_signal(sig),
-              "ConsoleSignalSink returns false cleanly when ostream throws");
-    }
-
-    // Negative smoke-test signal renders signed net_bps & negative net_profit cleanly
-    std::ostringstream neg_oss;
-    adapters::console::ConsoleSignalSink neg_sink(neg_oss);
-    ArbitrageSignal neg_sig{};
-    neg_sig.symbol               = SymbolID::BTCEUR;
-    neg_sig.buy_exchange         = ExchangeID::Kraken;
-    neg_sig.sell_exchange        = ExchangeID::OKX;
-    neg_sig.buy_levels_used      = 1;
-    neg_sig.sell_levels_used     = 1;
-    neg_sig.target_qty           = 1 * QTY_SCALE;
-    neg_sig.top_ask_price        = 1000 * PRICE_SCALE;
-    neg_sig.top_bid_price        = 999'80'000'000;
-    neg_sig.vwap_buy_price       = 1000 * PRICE_SCALE;
-    neg_sig.vwap_sell_price      = 999'80'000'000;
-    neg_sig.effective_buy_price  = 1000 * PRICE_SCALE;
-    neg_sig.effective_sell_price = 999'80'000'000;
-    neg_sig.buy_notional_quote   = 1000 * PRICE_SCALE;
-    neg_sig.net_profit_quote     = -20'000'000; // -0.20
-    neg_sig.gross_spread_bps     = -2;
-    neg_sig.net_spread_bps       = -2;
-    check(neg_sink.on_signal(neg_sig), "ConsoleSignalSink accepts negative smoke signal");
-
-    const std::string neg_rendered = neg_oss.str();
-    check(neg_rendered.find("gross_bps=-2 net_bps=-2") != std::string::npos &&
-              neg_rendered.find("net_profit=-0.20") != std::string::npos,
-          "ConsoleSignalSink renders negative smoke-test bps and profit cleanly",
-          "got: " + neg_rendered);
-}
-
 // 18. Negative --min-spread smoke-test mode
 void test_negative_min_spread_smoke_mode() {
     using namespace domain;
@@ -1434,110 +1632,6 @@ void test_negative_min_spread_smoke_mode() {
           "strict mode (min_net_spread_bps=0) rejects -2 bps spread");
 }
 
-// 19. ExchangeRecoveryState per-symbol quarantine & stream-wide reconnect
-void test_exchange_recovery_state() {
-    using namespace adapters::network;
-    using namespace domain;
-    using Clock = std::chrono::steady_clock;
-    std::cout << "\n--- Extracted Component: ExchangeRecoveryState ---\n";
-
-    // Single-symbol recovery, valid tick reset, 3rd failure quarantine, and 60s expiry
-    {
-        std::ostringstream log;
-        ExchangeRecoveryState recovery(log);
-        const Clock::time_point t0{std::chrono::seconds{100}};
-
-        check(recovery.on_invalidation(ExchangeID::Kraken, SymbolID::BTCEUR, t0) ==
-                  RecoveryAction::Resubscribe,
-              "attempt 1 returns Resubscribe");
-        check(!recovery.is_quarantined(SymbolID::BTCEUR), "not quarantined after attempt 1");
-
-        check(recovery.on_invalidation(ExchangeID::Kraken, SymbolID::BTCEUR, t0 + std::chrono::seconds{1}) ==
-                  RecoveryAction::Resubscribe,
-              "attempt 2 returns Resubscribe");
-        check(!recovery.is_quarantined(SymbolID::BTCEUR), "not quarantined after attempt 2");
-
-        // Valid tick resets consecutive_failures
-        recovery.on_valid_tick(SymbolID::BTCEUR);
-
-        check(recovery.on_invalidation(ExchangeID::Kraken, SymbolID::BTCEUR, t0 + std::chrono::seconds{2}) ==
-                  RecoveryAction::Resubscribe,
-              "attempt 1 after valid tick reset returns Resubscribe");
-        check(recovery.on_invalidation(ExchangeID::Kraken, SymbolID::BTCEUR, t0 + std::chrono::seconds{3}) ==
-                  RecoveryAction::Resubscribe,
-              "attempt 2 after valid tick reset returns Resubscribe");
-
-        // 3rd consecutive invalidation quarantines only BTCEUR for 60s
-        const auto t_quar = t0 + std::chrono::seconds{4};
-        check(recovery.on_invalidation(ExchangeID::Kraken, SymbolID::BTCEUR, t_quar) ==
-                  RecoveryAction::Quarantine,
-              "attempt 3 returns Quarantine");
-        check(recovery.is_quarantined(SymbolID::BTCEUR), "BTCEUR is quarantined");
-        check(!recovery.is_quarantined(SymbolID::ETHEUR), "healthy ETHEUR is not quarantined");
-        check(log.str().find("Quarantining BTC-EUR on Kraken for 60s after 3 consecutive snapshot failures") !=
-                  std::string::npos,
-              "logs quarantine warning");
-
-        // Duplicate invalidation while quarantined returns None; on_valid_tick does not lift quarantine
-        check(recovery.on_invalidation(ExchangeID::Kraken, SymbolID::BTCEUR, t_quar + std::chrono::seconds{10}) ==
-                  RecoveryAction::None,
-              "invalidation while quarantined returns None");
-        recovery.on_valid_tick(SymbolID::BTCEUR);
-        check(recovery.is_quarantined(SymbolID::BTCEUR), "on_valid_tick does not clear active quarantine");
-
-        // Expiry check: 59s -> false, 60s -> true
-        check(!recovery.try_release_quarantine(SymbolID::BTCEUR, t_quar + std::chrono::seconds{59}),
-              "try_release_quarantine returns false at 59s");
-        check(recovery.is_quarantined(SymbolID::BTCEUR), "still quarantined at 59s");
-        check(recovery.try_release_quarantine(SymbolID::BTCEUR, t_quar + std::chrono::seconds{60}),
-              "try_release_quarantine returns true at 60s");
-        check(!recovery.is_quarantined(SymbolID::BTCEUR), "quarantine cleared after 60s");
-
-        // After release, consecutive_failures was reset to 0 -> next invalidation is Resubscribe
-        check(recovery.on_invalidation(ExchangeID::Kraken, SymbolID::BTCEUR, t_quar + std::chrono::seconds{61}) ==
-                  RecoveryAction::Resubscribe,
-              "post-quarantine invalidation starts fresh at Resubscribe");
-    }
-
-    // Stream-wide failure: >= 3 distinct symbols invalidated within 5s -> ForceReconnect + reset
-    {
-        std::ostringstream log;
-        ExchangeRecoveryState recovery(log);
-        const Clock::time_point t0{std::chrono::seconds{500}};
-
-        check(recovery.on_invalidation(ExchangeID::OKX, SymbolID::BTCEUR, t0) ==
-                  RecoveryAction::Resubscribe,
-              "stream-wide symbol 1 returns Resubscribe");
-        check(recovery.on_invalidation(ExchangeID::OKX, SymbolID::ETHEUR, t0 + std::chrono::seconds{2}) ==
-                  RecoveryAction::Resubscribe,
-              "stream-wide symbol 2 returns Resubscribe");
-        check(recovery.on_invalidation(ExchangeID::OKX, SymbolID::SOLEUR, t0 + std::chrono::seconds{5}) ==
-                  RecoveryAction::ForceReconnect,
-              "3rd distinct symbol within 5s returns ForceReconnect");
-        check(!recovery.is_quarantined(SymbolID::BTCEUR) &&
-                  !recovery.is_quarantined(SymbolID::ETHEUR) &&
-                  !recovery.is_quarantined(SymbolID::SOLEUR),
-              "ForceReconnect resets all symbol states");
-    }
-
-    // 3 distinct symbols spaced > 5s apart do NOT trigger ForceReconnect
-    {
-        std::ostringstream log;
-        ExchangeRecoveryState recovery(log);
-        const Clock::time_point t0{std::chrono::seconds{1000}};
-
-        check(recovery.on_invalidation(ExchangeID::OKX, SymbolID::BTCEUR, t0) ==
-                  RecoveryAction::Resubscribe,
-              "spaced symbol 1 at 0s returns Resubscribe");
-        check(recovery.on_invalidation(ExchangeID::OKX, SymbolID::ETHEUR, t0 + std::chrono::seconds{6}) ==
-                  RecoveryAction::Resubscribe,
-              "spaced symbol 2 at 6s returns Resubscribe");
-        check(recovery.on_invalidation(ExchangeID::OKX, SymbolID::SOLEUR, t0 + std::chrono::seconds{12}) ==
-                  RecoveryAction::Resubscribe,
-              "spaced symbol 3 at 12s returns Resubscribe (not ForceReconnect)");
-    }
-}
-
 // 20. app::parse_cli & print_startup_banner
 void test_cli_parsing() {
     using namespace app;
@@ -1551,8 +1645,9 @@ void test_cli_parsing() {
         const char* argv[] = {"bot", "--help"};
         check(parse_cli(2, argv, cfg, out, err) == CliAction::ExitOk, "--help returns ExitOk");
         check(out.str().find("--zero-fees") != std::string::npos &&
-                  out.str().find("--min-spread") != std::string::npos,
-              "--help prints usage options");
+                  out.str().find("--min-spread") != std::string::npos &&
+                  out.str().find("pre-fee") != std::string::npos,
+              "--help prints usage options with pre-fee notional basis");
         check(err.str().empty(), "--help writes nothing to stderr");
     }
     {
@@ -1594,6 +1689,20 @@ void test_cli_parsing() {
               "print_startup_banner formats uncapped max_notional");
     }
 
+    // Equal --min-notional and --max-notional is accepted (same pre-fee basis)
+    {
+        engine::EngineConfig cfg{};
+        std::ostringstream out;
+        std::ostringstream err;
+        const char* argv[] = {"bot", "--min-notional", "100", "--max-notional", "100"};
+        check(parse_cli(5, argv, cfg, out, err) == CliAction::Run,
+              "equal --min-notional 100 --max-notional 100 returns Run");
+        check_eq(cfg.min_notional_quote, int64_t{100} * domain::PRICE_SCALE,
+                 "equal bounds set min_notional_quote == 100");
+        check_eq(cfg.max_notional_quote, int64_t{100} * domain::PRICE_SCALE,
+                 "equal bounds set max_notional_quote == 100");
+    }
+
     // Invalid flags return ExitError
     auto expect_error = [](std::initializer_list<const char*> args, const char* label) {
         std::vector<const char*> vec(args);
@@ -1607,12 +1716,262 @@ void test_cli_parsing() {
     expect_error({"bot", "--bogus"}, "unknown flag returns ExitError");
     expect_error({"bot", "--min-spread"}, "missing --min-spread arg returns ExitError");
     expect_error({"bot", "--min-spread", "abc"}, "non-integer --min-spread returns ExitError");
+    expect_error({"bot", "--min-spread", "3000000000"}, "out-of-int32 --min-spread returns ExitError");
     expect_error({"bot", "--min-notional", "-1"}, "negative --min-notional returns ExitError");
     expect_error({"bot", "--max-notional", "-1"}, "negative --max-notional returns ExitError");
     expect_error({"bot", "--cooldown-ms", "-1"}, "negative --cooldown-ms returns ExitError");
     expect_error({"bot", "--min-notional", "999999999999"}, "overflowing --min-notional returns ExitError");
     expect_error({"bot", "--min-notional", "100", "--max-notional", "50"},
                  "max_notional < min_notional returns ExitError");
+    expect_error({"bot", "--min-spread", "-3000000000"},
+                 "below-int32 --min-spread returns ExitError");
+    expect_error({"bot", "--max-symbol-stale-ms", "-1"},
+                 "negative --max-symbol-stale-ms returns ExitError");
+    expect_error({"bot", "--max-ex-ts-skew-ms", "-1"},
+                 "negative --max-ex-ts-skew-ms returns ExitError");
+    expect_error({"bot", "--max-symbol-stale-ms", "999999999999999"},
+                 "overflowing --max-symbol-stale-ms returns ExitError");
+    expect_error({"bot", "--max-ex-ts-skew-ms", "999999999999999"},
+                 "overflowing --max-ex-ts-skew-ms returns ExitError");
+
+    // --max-symbol-stale-ms & --max-ex-ts-skew-ms parsing, banner, help, and zero/default
+    {
+        engine::EngineConfig cfg{};
+        std::ostringstream out;
+        std::ostringstream err;
+        const char* argv[] = {
+            "bot", "--max-symbol-stale-ms", "3000", "--max-ex-ts-skew-ms", "500"
+        };
+        check(parse_cli(5, argv, cfg, out, err) == CliAction::Run,
+              "--max-symbol-stale-ms and --max-ex-ts-skew-ms return Run");
+        check_eq(cfg.max_symbol_staleness_ns, int64_t{3'000'000'000},
+                 "--max-symbol-stale-ms 3000 converts to 3'000'000'000 ns");
+        check_eq(cfg.max_exchange_ts_skew_ms, int64_t{500},
+                 "--max-ex-ts-skew-ms 500 sets 500 ms");
+
+        std::ostringstream banner;
+        print_startup_banner(banner, cfg);
+        check(banner.str().find("max_sym_stale_ms=3000 max_ex_ts_skew_ms=500") !=
+                  std::string::npos,
+              "print_startup_banner prints max_sym_stale_ms and max_ex_ts_skew_ms");
+
+        std::ostringstream help_out;
+        std::ostringstream help_err;
+        const char* help_argv[] = {"bot", "--help"};
+        check(parse_cli(2, help_argv, cfg, help_out, help_err) == CliAction::ExitOk &&
+                  help_out.str().find("--max-symbol-stale-ms") != std::string::npos &&
+                  help_out.str().find("--max-ex-ts-skew-ms") != std::string::npos,
+              "--help documents --max-symbol-stale-ms and --max-ex-ts-skew-ms");
+
+        engine::EngineConfig def_cfg{};
+        std::ostringstream def_out;
+        std::ostringstream def_err;
+        const char* def_argv[] = {"bot"};
+        check(parse_cli(1, def_argv, def_cfg, def_out, def_err) == CliAction::Run &&
+                  def_cfg.max_symbol_staleness_ns == 0 &&
+                  def_cfg.max_exchange_ts_skew_ms == 0,
+              "omitted staleness/skew flags preserve default 0 (disabled)");
+    }
+
+    // Exact INT32_MIN / INT32_MAX boundaries for --min-spread
+    {
+        engine::EngineConfig cfg{};
+        std::ostringstream out;
+        std::ostringstream err;
+        const char* argv_min[] = {"bot", "--min-spread", "-2147483648"};
+        check(parse_cli(3, argv_min, cfg, out, err) == CliAction::Run &&
+                  cfg.min_net_spread_bps == std::numeric_limits<int32_t>::min(),
+              "--min-spread INT32_MIN accepted");
+
+        const char* argv_max[] = {"bot", "--min-spread", "2147483647"};
+        check(parse_cli(3, argv_max, cfg, out, err) == CliAction::Run &&
+                  cfg.min_net_spread_bps == std::numeric_limits<int32_t>::max(),
+              "--min-spread INT32_MAX accepted");
+    }
+
+    // --max-notional 0 (uncapped) with positive --min-notional, and --cooldown-ms 0
+    {
+        engine::EngineConfig cfg{};
+        std::ostringstream out;
+        std::ostringstream err;
+        const char* argv[] = {
+            "bot", "--min-notional", "100", "--max-notional", "0", "--cooldown-ms", "0"
+        };
+        check(parse_cli(7, argv, cfg, out, err) == CliAction::Run,
+              "--max-notional 0 with positive --min-notional and --cooldown-ms 0 returns Run");
+        check_eq(cfg.min_notional_quote, int64_t{100} * domain::PRICE_SCALE,
+                 "uncapped max preserves min_notional == 100");
+        check_eq(cfg.max_notional_quote, int64_t{0}, "uncapped max sets max_notional == 0");
+        check_eq(cfg.signal_cooldown_ns, int64_t{0}, "--cooldown-ms 0 sets cooldown == 0");
+    }
+
+    // Duplicate flags use last-wins semantics
+    {
+        engine::EngineConfig cfg{};
+        std::ostringstream out;
+        std::ostringstream err;
+        const char* argv[] = {
+            "bot",
+            "--min-spread", "50", "--min-spread", "12",
+            "--min-notional", "100", "--min-notional", "25",
+            "--max-notional", "500", "--max-notional", "200",
+            "--cooldown-ms", "900", "--cooldown-ms", "150"
+        };
+        check(parse_cli(17, argv, cfg, out, err) == CliAction::Run,
+              "duplicate CLI flags return Run");
+        check_eq(cfg.min_net_spread_bps, int64_t{12}, "duplicate --min-spread uses last value");
+        check_eq(cfg.min_notional_quote, int64_t{25} * domain::PRICE_SCALE,
+                 "duplicate --min-notional uses last value");
+        check_eq(cfg.max_notional_quote, int64_t{200} * domain::PRICE_SCALE,
+                 "duplicate --max-notional uses last value");
+        check_eq(cfg.signal_cooldown_ns, int64_t{150'000'000},
+                 "duplicate --cooldown-ms uses last value");
+    }
+}
+
+// 21. evaluate_pair direct boundary guards (negative config, clamping, int32 spread overflow)
+void test_evaluate_pair_boundary_guards() {
+    using namespace domain;
+    std::cout << "\n--- evaluate_pair Boundary Guards ---\n";
+
+    const auto buy_book = make_ask_book(
+        ExchangeID::OKX, SymbolID::ETHEUR, {{1000 * PRICE_SCALE, 2 * QTY_SCALE}});
+    const auto sell_book = make_bid_book(
+        ExchangeID::Kraken, SymbolID::ETHEUR, {{1020 * PRICE_SCALE, 2 * QTY_SCALE}});
+
+    // Negative config bounds rejected
+    {
+        engine::EngineConfig cfg{};
+        cfg.taker_fee_bps = {};
+        cfg.min_net_spread_bps = 10;
+        cfg.min_notional_quote = -1;
+        check(!engine::evaluate_pair(buy_book, sell_book, 0, 0, cfg, 1, 0, 0).has_value(),
+              "evaluate_pair rejects negative min_notional_quote");
+
+        cfg.min_notional_quote = 0;
+        cfg.max_notional_quote = -1;
+        check(!engine::evaluate_pair(buy_book, sell_book, 0, 0, cfg, 1, 0, 0).has_value(),
+              "evaluate_pair rejects negative max_notional_quote");
+
+        cfg.max_notional_quote = 0;
+        cfg.min_profit_quote = -1;
+        check(!engine::evaluate_pair(buy_book, sell_book, 0, 0, cfg, 1, 0, 0).has_value(),
+              "evaluate_pair rejects negative min_profit_quote");
+
+        cfg.min_profit_quote = 0;
+        cfg.min_notional_quote = 100 * PRICE_SCALE;
+        cfg.max_notional_quote = 50 * PRICE_SCALE;
+        check(!engine::evaluate_pair(buy_book, sell_book, 0, 0, cfg, 1, 0, 0).has_value(),
+              "evaluate_pair rejects max_notional_quote < min_notional_quote");
+    }
+
+    // exchange_ts_diff_ms clamping to [0, INT32_MAX]
+    {
+        engine::EngineConfig cfg{};
+        cfg.taker_fee_bps = {};
+        cfg.min_net_spread_bps = 10;
+        cfg.min_notional_quote = 0;
+
+        const auto sig_neg = engine::evaluate_pair(buy_book, sell_book, 0, 0, cfg, 1, 0, -42);
+        check(sig_neg.has_value(), "evaluate_pair accepts negative exchange_ts_diff_ms");
+        if (sig_neg) {
+            check_eq(sig_neg->exchange_ts_diff_ms, int32_t{0},
+                     "evaluate_pair clamps negative exchange_ts_diff_ms to 0");
+        }
+
+        const int64_t huge_diff = int64_t{std::numeric_limits<int32_t>::max()} + 12345;
+        const auto sig_huge = engine::evaluate_pair(buy_book, sell_book, 0, 0, cfg, 1, 0, huge_diff);
+        check(sig_huge.has_value(), "evaluate_pair accepts >INT32_MAX exchange_ts_diff_ms");
+        if (sig_huge) {
+            check_eq(sig_huge->exchange_ts_diff_ms, std::numeric_limits<int32_t>::max(),
+                     "evaluate_pair clamps >INT32_MAX exchange_ts_diff_ms to INT32_MAX");
+        }
+    }
+
+    // int32_t spread-bps overflow rejection vs just-below-limit acceptance
+    {
+        engine::EngineConfig cfg{};
+        cfg.taker_fee_bps = {};
+        cfg.min_net_spread_bps = 0;
+        cfg.min_notional_quote = 0;
+
+        const auto dust_buy = make_ask_book(
+            ExchangeID::OKX, SymbolID::ETHEUR, {{1, 1 * QTY_SCALE}});
+        const auto overflow_sell = make_bid_book(
+            ExchangeID::Kraken, SymbolID::ETHEUR, {{300'000, 1 * QTY_SCALE}});
+        check(!engine::evaluate_pair(dust_buy, overflow_sell, 0, 0, cfg, 1, 0, 0).has_value(),
+              "evaluate_pair rejects spread_bps exceeding INT32_MAX");
+
+        const auto ok_sell = make_bid_book(
+            ExchangeID::Kraken, SymbolID::ETHEUR, {{200'000, 1 * QTY_SCALE}});
+        const auto sig_ok = engine::evaluate_pair(dust_buy, ok_sell, 0, 0, cfg, 1, 0, 0);
+        check(sig_ok.has_value(), "evaluate_pair accepts large spread_bps <= INT32_MAX");
+        if (sig_ok) {
+            check_eq(sig_ok->gross_spread_bps, int32_t{1'999'990'000},
+                     "evaluate_pair exact gross_spread_bps near INT32_MAX");
+            check_eq(sig_ok->net_spread_bps, int32_t{1'999'990'000},
+                     "evaluate_pair exact net_spread_bps near INT32_MAX");
+        }
+    }
+}
+
+// 22. ArbitrageEngine INVALID_FEE_RATE (taker_fee_bps >= 10'000 or < 0)
+void test_engine_invalid_fee_rate() {
+    using namespace domain;
+    std::cout << "\n--- ArbitrageEngine INVALID_FEE_RATE ---\n";
+
+    for (const int64_t bad_bps : {int64_t{10'000}, int64_t{15'000}, int64_t{-1}}) {
+        RecordingSink sink;
+        engine::EngineConfig cfg{};
+        cfg.taker_fee_bps = {};
+        cfg.taker_fee_bps[static_cast<std::size_t>(ExchangeID::OKX)] = bad_bps;
+        cfg.min_net_spread_bps = 0;
+        cfg.min_notional_quote = 0;
+        engine::ArbitrageEngine<RecordingSink> eng(sink, cfg);
+
+        // Huge spread in both directions would emit if fee rate were accepted
+        eng.on_tick(make_full_book(
+            ExchangeID::OKX, SymbolID::BTCEUR,
+            {{10000 * PRICE_SCALE, 2 * QTY_SCALE}},
+            {{10001 * PRICE_SCALE, 2 * QTY_SCALE}},
+            1'000'000'000));
+        eng.on_tick(make_full_book(
+            ExchangeID::Kraken, SymbolID::BTCEUR,
+            {{50000 * PRICE_SCALE, 2 * QTY_SCALE}},
+            {{50001 * PRICE_SCALE, 2 * QTY_SCALE}},
+            1'100'000'000));
+        eng.on_tick(make_full_book(
+            ExchangeID::Kraken, SymbolID::BTCEUR,
+            {{100 * PRICE_SCALE, 2 * QTY_SCALE}},
+            {{101 * PRICE_SCALE, 2 * QTY_SCALE}},
+            1'200'000'000));
+        check_eq(sink.signals.size(), std::size_t{0},
+                 ("INVALID_FEE_RATE suppresses both directions for bps=" + std::to_string(bad_bps)).c_str());
+    }
+
+    // Upper valid boundary: 9'999 bps (99.99% fee) still emits on an extreme spread
+    {
+        RecordingSink sink;
+        engine::EngineConfig cfg{};
+        cfg.taker_fee_bps = {};
+        cfg.taker_fee_bps[static_cast<std::size_t>(ExchangeID::OKX)] = 9'999;
+        cfg.min_net_spread_bps = 0;
+        cfg.min_notional_quote = 0;
+        engine::ArbitrageEngine<RecordingSink> eng(sink, cfg);
+
+        eng.on_tick(make_full_book(
+            ExchangeID::OKX, SymbolID::BTCEUR,
+            {{99 * PRICE_SCALE, 2 * QTY_SCALE}},
+            {{100 * PRICE_SCALE, 2 * QTY_SCALE}},
+            1'000'000'000));
+        eng.on_tick(make_full_book(
+            ExchangeID::Kraken, SymbolID::BTCEUR,
+            {{10000 * PRICE_SCALE, 2 * QTY_SCALE}},
+            {{10001 * PRICE_SCALE, 2 * QTY_SCALE}},
+            1'100'000'000));
+        check_eq(sink.signals.size(), std::size_t{1},
+                 "taker_fee_bps == 9999 (upper valid boundary) still emits on huge spread");
+    }
 }
 
 } // namespace
@@ -1637,13 +1996,10 @@ int main() {
     test_engine_adversarial_malformed_and_out_of_order_ticks();
     test_engine_cross_symbol_isolation();
 
-    test_console_signal_sink_formatting();
     test_negative_min_spread_smoke_mode();
-    test_exchange_recovery_state();
     test_cli_parsing();
+    test_evaluate_pair_boundary_guards();
+    test_engine_invalid_fee_rate();
 
-    std::cout << "\n========================================\n"
-              << "Engine tests summary: " << g_passed << " passed, " << g_failed << " failed\n"
-              << "========================================\n";
-    return (g_failed == 0) ? 0 : 1;
+    return test_harness::summarize("Engine tests summary");
 }
