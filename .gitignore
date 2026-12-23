@@ -15,3 +15,5 @@ compile_commands.json
 *.dylib
 *.exe
 docs/
+__pycache__/
+*.py[cod]
