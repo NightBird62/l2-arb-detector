@@ -13,12 +13,14 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <deque>
 #include <functional>
 #include <iostream>
 #include <memory>
 #include <openssl/err.h>
 #include <openssl/ssl.h>
+#include <simdjson.h>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -37,7 +39,7 @@ struct WsClientTestAccess;
 class WsClient : public std::enable_shared_from_this<WsClient> {
     friend struct WsClientTestAccess;
 public:
-    using MessageCallback = std::function<void(std::string_view, int64_t)>;
+    using MessageCallback = std::function<void(simdjson::padded_string_view, int64_t)>;
     using DisconnectCallback = std::function<void()>;
     using PongMatcher = std::function<bool(std::string_view)>;
     using ActivityCallback = std::function<void(int64_t)>;
@@ -204,7 +206,7 @@ private:
 
         Session(net::io_context& ioc, ssl::context& ctx, uint64_t g)
             : ws(ioc, ctx), gen(g) {
-            buffer.reserve(DEFAULT_READ_BUFFER_RESERVE);
+            buffer.reserve(DEFAULT_READ_BUFFER_RESERVE + simdjson::SIMDJSON_PADDING);
         }
     };
 
@@ -458,8 +460,15 @@ private:
 
         last_rx_ts_ = now;
 
+        // Reserve and zero trailing SIMDJSON_PADDING before calling data() in case
+        // prepare() compacts or reallocates flat_buffer.
+        const auto pad = session_->buffer.prepare(simdjson::SIMDJSON_PADDING);
+        std::memset(pad.data(), 0, pad.size());
         const auto data = session_->buffer.data();
-        const std::string_view msg(static_cast<const char*>(data.data()), data.size());
+        const simdjson::padded_string_view msg(
+            static_cast<const char*>(data.data()),
+            data.size(),
+            data.size() + pad.size());
         if (is_pong_ && is_pong_(msg)) {
             if (on_activity_) on_activity_(now_ns);
         } else {
@@ -471,7 +480,7 @@ private:
             reconnect_delay_ = initial_reconnect_delay_;
         }
 
-        session_->buffer.consume(session_->buffer.size());
+        session_->buffer.clear();
         op_guard.active = false;
         release_session_op(gen);
         do_read(gen);

@@ -55,6 +55,48 @@ namespace adapters::console {
                 }
             }
 
+            void append_uint_padded(uint64_t value, std::size_t width) noexcept {
+                char tmp[20]{};
+                std::size_t len = 0;
+                do {
+                    tmp[len++] = static_cast<char>('0' + (value % 10ULL));
+                    value /= 10ULL;
+                } while (value > 0);
+                for (std::size_t i = len; i < width; ++i) {
+                    append('0');
+                }
+                for (std::size_t i = len; i > 0; --i) {
+                    append(tmp[i - 1]);
+                }
+            }
+
+            void append_utc_timestamp(std::chrono::system_clock::time_point tp) noexcept {
+                const auto ms_tp = std::chrono::floor<std::chrono::milliseconds>(tp);
+                const auto day_tp = std::chrono::floor<std::chrono::days>(ms_tp);
+                const std::chrono::year_month_day ymd{day_tp};
+                const std::chrono::hh_mm_ss<std::chrono::milliseconds> hms{ms_tp - day_tp};
+
+                int64_t year = static_cast<int>(ymd.year());
+                if (year < 0) {
+                    append('-');
+                    year = -year;
+                }
+                append_uint_padded(static_cast<uint64_t>(year), 4);
+                append('-');
+                append_uint_padded(static_cast<unsigned>(ymd.month()), 2);
+                append('-');
+                append_uint_padded(static_cast<unsigned>(ymd.day()), 2);
+                append('T');
+                append_uint_padded(static_cast<uint64_t>(hms.hours().count()), 2);
+                append(':');
+                append_uint_padded(static_cast<uint64_t>(hms.minutes().count()), 2);
+                append(':');
+                append_uint_padded(static_cast<uint64_t>(hms.seconds().count()), 2);
+                append('.');
+                append_uint_padded(static_cast<uint64_t>(hms.subseconds().count()), 3);
+                append('Z');
+            }
+
             void finish_line() noexcept {
                 buf[pos++] = '\n';
             }
@@ -109,8 +151,12 @@ namespace adapters::console {
             }
         };
 
-        inline void format_signal(LineBuilder& line, const domain::ArbitrageSignal& sig) noexcept {
-            line.append("[ARB] ");
+        inline void format_signal(
+            LineBuilder& line,
+            const domain::ArbitrageSignal& sig,
+            std::chrono::system_clock::time_point wall_time = std::chrono::system_clock::now()) noexcept {
+            line.append_utc_timestamp(wall_time);
+            line.append(" [ARB] ");
             line.append(domain::symbol_to_string(sig.symbol));
             line.append(" BUY ");
             line.append(domain::exchange_to_string(sig.buy_exchange));
@@ -184,15 +230,18 @@ namespace adapters::console {
                 dropped_signals_.fetch_add(1, std::memory_order_relaxed);
                 return false;
             }
+            wake_consumer();
             return true;
         }
 
         void flush() noexcept {
             flush_req_.fetch_add(1, std::memory_order_release);
+            wake_consumer();
         }
 
         void stop() noexcept {
             stop_requested_.store(true, std::memory_order_release);
+            wake_consumer();
             if (worker_.joinable()) {
                 worker_.join();
             }
@@ -214,10 +263,20 @@ namespace adapters::console {
         }
 
     private:
+        void wake_consumer() noexcept {
+            // Dekker seq_cst fence pairs with consumer_loop()'s fence before parking.
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            if (consumer_sleeping_.load(std::memory_order_relaxed) != 0U) {
+                if (consumer_sleeping_.exchange(0U, std::memory_order_acq_rel) != 0U) {
+                    consumer_sleeping_.notify_one();
+                }
+            }
+        }
+
         void write_signal(const domain::ArbitrageSignal& sig) noexcept {
             try {
                 detail::LineBuilder line;
-                detail::format_signal(line, sig);
+                detail::format_signal(line, sig, std::chrono::system_clock::now());
                 const std::string_view sv = line.view();
                 out_.write(sv.data(), static_cast<std::streamsize>(sv.size()));
             } catch (...) {
@@ -266,7 +325,21 @@ namespace adapters::console {
                     ++idle_spins;
                     std::this_thread::yield();
                 } else {
-                    std::this_thread::sleep_for(std::chrono::microseconds{200});
+                    consumer_sleeping_.store(1U, std::memory_order_relaxed);
+                    std::atomic_thread_fence(std::memory_order_seq_cst);
+
+                    const bool has_work =
+                        !ring_->empty() ||
+                        flush_req_.load(std::memory_order_acquire) != last_flush_seen ||
+                        stop_requested_.load(std::memory_order_acquire);
+                    if (has_work) {
+                        consumer_sleeping_.store(0U, std::memory_order_relaxed);
+                        idle_spins = 0;
+                        continue;
+                    }
+
+                    consumer_sleeping_.wait(1U, std::memory_order_acquire);
+                    idle_spins = 0;
                 }
             }
         }
@@ -279,6 +352,7 @@ namespace adapters::console {
         std::atomic<uint64_t> dropped_signals_{0};
         std::atomic<uint64_t> flush_req_{0};
         std::atomic<bool> stop_requested_{false};
+        alignas(64) std::atomic<uint32_t> consumer_sleeping_{0};
         bool dropped_logged_{false};
         std::thread worker_;
     };

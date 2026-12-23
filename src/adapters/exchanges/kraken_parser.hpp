@@ -141,18 +141,24 @@ namespace adapters::exchanges {
             return book_utils::materialize_tick(*view);
         }
 
-        // Zero-copy hot-path parse: returned spans point into SymbolBook (or emit_scratch_
-        // when sub-1e-8 dust levels are filtered out) and remain valid until the next
-        // parse()/parse_view()/reset() call on this parser.
+        // Safe fallback for unpadded views (e.g., unit tests); copies into padded_buf_.
         [[nodiscard]] std::optional<domain::OrderBookView> parse_view(
             std::string_view raw_json, int64_t local_recv_ts_ns) {
             fill_padded_buffer(padded_buf_, raw_json, simdjson::SIMDJSON_PADDING);
             const simdjson::padded_string_view view(
                 padded_buf_.data(), raw_json.size(), padded_buf_.size());
+            return parse_view(view, local_recv_ts_ns);
+        }
 
+        // Zero-copy hot-path parse: caller guarantees at least simdjson::SIMDJSON_PADDING
+        // readable bytes past raw_json.size(). Returned spans point into SymbolBook
+        // (or emit_scratch_ when sub-1e-8 dust levels are filtered out) and remain valid
+        // until the next parse()/parse_view()/reset() call on this parser.
+        [[nodiscard]] std::optional<domain::OrderBookView> parse_view(
+            simdjson::padded_string_view raw_json, int64_t local_recv_ts_ns) {
             simdjson::ondemand::document doc;
             simdjson::ondemand::object root;
-            if (parser_.iterate(view).get(doc) != simdjson::SUCCESS ||
+            if (parser_.iterate(raw_json).get(doc) != simdjson::SUCCESS ||
                 doc.get_object().get(root) != simdjson::SUCCESS) {
                 return std::nullopt;
             }
@@ -216,6 +222,18 @@ namespace adapters::exchanges {
             }
 
             book.has_snapshot = true;
+
+            // Valid delta touching only levels beyond BOOK_DEPTH (or empty delta):
+            // CRC32 and L0 integrity were verified above, so refresh liveness without
+            // emitting a redundant tick to the engine.
+            if (!is_snapshot && !meta.touched_top_depth) {
+                if (meta.applied_any_level) {
+                    ++stats_.deep_updates_skipped;
+                }
+                if (on_activity_) on_activity_(local_recv_ts_ns);
+                return std::nullopt;
+            }
+
             return emit_view(book, *symbol, local_recv_ts_ns, meta.exchange_ts_ms);
         }
 
@@ -224,6 +242,8 @@ namespace adapters::exchanges {
 
         struct ParsedBookMeta {
             bool has_checksum{false};
+            bool applied_any_level{false};
+            bool touched_top_depth{false};
             uint64_t expected_crc{0};
             int64_t exchange_ts_ms{0};
         };
@@ -255,12 +275,13 @@ namespace adapters::exchanges {
                 ask_count = 0;
             }
 
-            void apply_level(domain::OrderType side,
-                             int64_t price,
-                             int64_t qty,
-                             const ChecksumToken& price_tok,
-                             const ChecksumToken& qty_tok,
-                             bool is_delete) noexcept {
+            // Returns true if the mutation changed any level within domain::BOOK_DEPTH.
+            [[nodiscard]] bool apply_level(domain::OrderType side,
+                                           int64_t price,
+                                           int64_t qty,
+                                           const ChecksumToken& price_tok,
+                                           const ChecksumToken& qty_tok,
+                                           bool is_delete) noexcept {
                 const bool is_bid = (side == domain::OrderType::Bid);
                 auto& levels = is_bid ? bids : asks;
                 auto& tokens = is_bid ? bid_tokens : ask_tokens;
@@ -278,16 +299,17 @@ namespace adapters::exchanges {
                         levels[idx].qty = qty;
                         tokens[idx] = ChecksumPair{price_tok, qty_tok};
                     }
-                    return;
+                    return idx < domain::BOOK_DEPTH;
                 }
 
-                if (is_delete || idx >= MAX_TRACKED_LEVELS) return;
+                if (is_delete || idx >= MAX_TRACKED_LEVELS) return false;
 
                 const std::size_t new_count =
                     std::min<std::size_t>(static_cast<std::size_t>(count) + 1, MAX_TRACKED_LEVELS);
                 book_utils::insert_at(levels.data(), new_count, idx, domain::PriceLevel{price, qty});
                 book_utils::insert_at(tokens.data(), new_count, idx, ChecksumPair{price_tok, qty_tok});
                 count = static_cast<uint8_t>(new_count);
+                return idx < domain::BOOK_DEPTH;
             }
 
             [[nodiscard]] constexpr uint32_t compute_checksum() const noexcept {
@@ -349,9 +371,13 @@ namespace adapters::exchanges {
                     if (field.value().get_array().get(arr) != simdjson::SUCCESS) {
                         return false;
                     }
-                    if (!apply_levels(arr, book, side)) {
+                    bool side_applied = false;
+                    bool side_touched_top = false;
+                    if (!apply_levels(arr, book, side, side_applied, side_touched_top)) {
                         return false;
                     }
+                    meta.applied_any_level = meta.applied_any_level || side_applied;
+                    meta.touched_top_depth = meta.touched_top_depth || side_touched_top;
                 } else if (key == "checksum") {
                     const auto crc_err = field.value().get_uint64().get(meta.expected_crc);
                     if (crc_err != simdjson::SUCCESS ||
@@ -467,7 +493,11 @@ namespace adapters::exchanges {
         }
 
         [[nodiscard]] static bool apply_levels(
-            simdjson::ondemand::array& arr, SymbolBook& book, domain::OrderType side) {
+            simdjson::ondemand::array& arr,
+            SymbolBook& book,
+            domain::OrderType side,
+            bool& applied_any,
+            bool& touched_top_depth) {
             auto read_num_token = [](auto& f, std::string_view& out) {
                 simdjson::ondemand::json_type t;
                 return f.value().type().get(t) == simdjson::SUCCESS &&
@@ -475,7 +505,11 @@ namespace adapters::exchanges {
                        f.value().raw_json_token().get(out) == simdjson::SUCCESS;
             };
 
+            applied_any = false;
+            touched_top_depth = false;
+
             for (auto elem : arr) {
+                applied_any = true;
                 simdjson::ondemand::object lvl_obj;
                 if (elem.get_object().get(lvl_obj) != simdjson::SUCCESS) return false;
 
@@ -497,7 +531,9 @@ namespace adapters::exchanges {
                 if (!price || !qty || !price_tok || !qty_tok || *price <= 0 || *qty < 0) return false;
 
                 const bool is_delete = is_literal_zero_token(qty_sv);
-                book.apply_level(side, *price, *qty, *price_tok, *qty_tok, is_delete);
+                if (book.apply_level(side, *price, *qty, *price_tok, *qty_tok, is_delete)) {
+                    touched_top_depth = true;
+                }
             }
             return true;
         }

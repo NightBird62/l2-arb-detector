@@ -1786,8 +1786,16 @@ void test_kraken_parser() {
               "KrakenBookParser stays compact on stack (books_ heap-allocated)");
 
         int invalidated_calls = 0;
+        int activity_calls = 0;
+        int64_t last_activity_ts = 0;
         constexpr std::size_t SUB_DEPTH = 100;
-        KrakenBookParser parser([&](SymbolID) { ++invalidated_calls; }, SUB_DEPTH);
+        KrakenBookParser parser(
+            [&](SymbolID) { ++invalidated_calls; },
+            SUB_DEPTH,
+            [&](int64_t ts_ns) {
+                ++activity_calls;
+                last_activity_ts = ts_ns;
+            });
 
         std::vector<KrakenLevelStr> bids100;
         std::vector<KrakenLevelStr> asks100;
@@ -1818,17 +1826,74 @@ void test_kraken_parser() {
                      "Kraken depth=100: snap asks[49] == 10050");
         }
 
-        // Mutating a deep level (index 60, outside Top-10 and Top-50) must NOT change CRC32
+        // Mutating a deep level (index 60, outside Top-10 and Top-50) must NOT change CRC32,
+        // skips emitting a redundant tick, increments deep_updates_skipped, and refreshes liveness.
         bids100[60].qty = "7.5";
         asks100[60].qty = "8.25";
-        auto t_deep = parser.parse(
+        auto t_deep = parser.parse_view(
             build_kraken_book_json(
                 "update", "BTC/EUR",
                 {{bids100[60].price, "7.5"}},
                 {{asks100[60].price, "8.25"}},
                 snap100_crc),
             801);
-        check(t_deep.has_value(), "Kraken depth=100: deep update outside top-10 keeps top-10 CRC32 valid");
+        check(!t_deep.has_value(),
+              "Kraken depth=100: deep update outside top-50 skips emitting redundant tick");
+        check_eq(parser.stats().deep_updates_skipped, uint64_t{1},
+                 "Kraken depth=100: deep_updates_skipped == 1 after deep modify");
+        check_eq(activity_calls, 1,
+                 "Kraken depth=100: deep update invokes activity callback");
+        check_eq(last_activity_ts, int64_t{801},
+                 "Kraken depth=100: activity callback receives exact ts 801");
+        check_eq(invalidated_calls, 0,
+                 "Kraken depth=100: valid deep update does not invalidate");
+
+        // Deep-only insert and delete (beyond top-50) also skip emitting while verifying CRC32
+        check(!parser.parse_view(
+                   build_kraken_book_json("update", "BTC/EUR", {{"9800.0", "2.0"}}, {}, snap100_crc),
+                   802)
+                   .has_value(),
+              "Kraken depth=100: deep-only insert skips emitting");
+        check(!parser.parse_view(
+                   build_kraken_book_json("update", "BTC/EUR", {{"9800.0", "0"}}, {}, snap100_crc),
+                   803)
+                   .has_value(),
+              "Kraken depth=100: deep-only delete skips emitting");
+        check_eq(parser.stats().deep_updates_skipped, uint64_t{3},
+                 "Kraken depth=100: deep_updates_skipped == 3 after modify + insert + delete");
+        check_eq(activity_calls, 3,
+                 "Kraken depth=100: deep insert/delete invoke activity callback");
+
+        // Empty update (no levels applied): refreshes liveness without incrementing deep_updates_skipped
+        check(!parser.parse_view(
+                   build_kraken_book_json("update", "BTC/EUR", {}, {}, snap100_crc),
+                   804)
+                   .has_value(),
+              "Kraken depth=100: empty update skips emitting");
+        check_eq(parser.stats().deep_updates_skipped, uint64_t{3},
+                 "Kraken depth=100: empty update does not increment deep_updates_skipped");
+        check_eq(activity_calls, 4,
+                 "Kraken depth=100: empty update invokes activity callback");
+
+        // Mixed update (deep level index 60 + top-50 level index 20, outside top-10 CRC) emits a view
+        bids100[20].qty = "2.5";
+        auto t_mixed = parser.parse_view(
+            build_kraken_book_json(
+                "update", "BTC/EUR",
+                {{bids100[60].price, "7.5"}, {bids100[20].price, "2.5"}},
+                {},
+                snap100_crc),
+            805);
+        check(t_mixed.has_value(),
+              "Kraken depth=100: mixed deep + top-50 update emits view");
+        if (t_mixed) {
+            check_eq(t_mixed->bids[20].qty, int64_t{250'000'000},
+                     "Kraken depth=100: mixed update applied top-50 level qty");
+        }
+        check_eq(parser.stats().deep_updates_skipped, uint64_t{3},
+                 "Kraken depth=100: mixed update does not increment deep_updates_skipped");
+        check_eq(activity_calls, 4,
+                 "Kraken depth=100: emitted mixed update does not invoke activity callback");
 
         // Delete top 30 levels -> levels 30..79 (including modified index 60) promote into emitted Top-50 tick
         std::vector<KrakenLevelStr> del30_bids;
@@ -1844,7 +1909,7 @@ void test_kraken_parser() {
         const uint32_t post_del30_crc = compute_kraken_crc_decimal(new_top10_asks, new_top10_bids);
 
         auto t_del = parser.parse(
-            build_kraken_book_json("update", "BTC/EUR", del30_bids, del30_asks, post_del30_crc), 802);
+            build_kraken_book_json("update", "BTC/EUR", del30_bids, del30_asks, post_del30_crc), 806);
         check(t_del.has_value(), "Kraken depth=100: deleting top 30 promotes deeper levels with valid CRC32");
         if (t_del) {
             check_eq(static_cast<int>(t_del->bid_count), static_cast<int>(BOOK_DEPTH),
@@ -1863,6 +1928,23 @@ void test_kraken_parser() {
                      "Kraken depth=100: promoted asks[49] == 10080 (from index 79)");
         }
         check_eq(invalidated_calls, 0, "Kraken depth=100: zero invalidations across deep update and deletions");
+
+        // Deep-only update (index 60 of remaining 70 levels -> price 9910.0) with INVALID CRC32
+        // must fail closed: invalidate, increment checksum_mismatches, and NOT skip/refresh activity.
+        const auto bad_deep = parser.parse_view(
+            build_kraken_book_json("update", "BTC/EUR", {{bids100[90].price, "3.0"}}, {},
+                                   post_del30_crc ^ 0x1U),
+            807);
+        check(!bad_deep.has_value(),
+              "Kraken depth=100: deep-only update with bad CRC32 returns nullopt");
+        check_eq(parser.stats().checksum_mismatches, uint64_t{1},
+                 "Kraken depth=100: deep-only bad CRC32 increments checksum_mismatches");
+        check_eq(parser.stats().deep_updates_skipped, uint64_t{3},
+                 "Kraken depth=100: deep-only bad CRC32 does not increment deep_updates_skipped");
+        check_eq(activity_calls, 4,
+                 "Kraken depth=100: deep-only bad CRC32 does not invoke activity callback");
+        check_eq(invalidated_calls, 1,
+                 "Kraken depth=100: deep-only bad CRC32 fires on_invalidated");
     }
 
     // 5.10 Single-pass parsing: omitted timestamp, out-of-order JSON fields, omitted bids/asks on updates
@@ -2332,6 +2414,45 @@ void test_kraken_parser_depth_and_timestamp_edge_cases() {
               "Kraken non-string timestamp: subsequent update ignored after invalidation");
         check_eq(inv, 2, "Kraken non-string timestamp: ignored update does not re-invalidate");
     }
+
+    // Zero-copy padded_string_view overloads match string_view fallback and fail closed when unpadded
+    {
+        OkxBookParser okx_p;
+        const std::string okx_raw = build_okx_book_json(
+            "snapshot", "BTC-EUR", {{"84000.0", "1.5"}}, {{"84001.0", "2.0"}}, 10, -1);
+        const simdjson::padded_string okx_padded(okx_raw);
+        const auto okx_zero_copy = okx_p.parse_view(
+            static_cast<simdjson::padded_string_view>(okx_padded), 100);
+        check(okx_zero_copy.has_value(), "OkxBookParser padded_string_view parses valid snapshot");
+        if (okx_zero_copy) {
+            check_eq(okx_zero_copy->bids[0].price, int64_t{84000} * PRICE_SCALE,
+                     "OkxBookParser padded_string_view best bid exact");
+            check_eq(okx_zero_copy->asks[0].price, int64_t{84001} * PRICE_SCALE,
+                     "OkxBookParser padded_string_view best ask exact");
+        }
+        const simdjson::padded_string_view okx_unpadded(okx_raw.data(), okx_raw.size(), okx_raw.size());
+        check(!okx_p.parse_view(okx_unpadded, 101).has_value(),
+              "OkxBookParser padded_string_view fails closed when unpadded");
+
+        KrakenBookParser krk_p;
+        const std::vector<KrakenLevelStr> kb = {{"2000.0", "1.0"}};
+        const std::vector<KrakenLevelStr> ka = {{"2001.0", "1.5"}};
+        const std::string krk_raw = build_kraken_book_json(
+            "snapshot", "ETH/EUR", kb, ka, compute_kraken_crc_decimal(ka, kb));
+        const simdjson::padded_string krk_padded(krk_raw);
+        const auto krk_zero_copy = krk_p.parse_view(
+            static_cast<simdjson::padded_string_view>(krk_padded), 200);
+        check(krk_zero_copy.has_value(), "KrakenBookParser padded_string_view parses valid snapshot");
+        if (krk_zero_copy) {
+            check_eq(krk_zero_copy->bids[0].price, int64_t{2000} * PRICE_SCALE,
+                     "KrakenBookParser padded_string_view best bid exact");
+            check_eq(krk_zero_copy->asks[0].price, int64_t{2001} * PRICE_SCALE,
+                     "KrakenBookParser padded_string_view best ask exact");
+        }
+        const simdjson::padded_string_view krk_unpadded(krk_raw.data(), krk_raw.size(), krk_raw.size());
+        check(!krk_p.parse_view(krk_unpadded, 201).has_value(),
+              "KrakenBookParser padded_string_view fails closed when unpadded");
+    }
 }
 
 // ============================================================================
@@ -2368,15 +2489,25 @@ void test_console_signal_sink_formatting() {
     const auto saved_prec  = oss.precision();
     const auto saved_fill  = oss.fill();
 
+    int64_t before_ms = 0;
+    int64_t after_ms = 0;
     {
         adapters::console::ConsoleSignalSink sink(oss);
         static_assert(noexcept(sink.on_signal(sig)), "ConsoleSignalSink::on_signal must be noexcept");
         static_assert(noexcept(sink.flush()), "ConsoleSignalSink::flush must be noexcept");
         static_assert(noexcept(sink.stop()), "ConsoleSignalSink::stop must be noexcept");
 
+        before_ms = std::chrono::floor<std::chrono::milliseconds>(
+                        std::chrono::system_clock::now())
+                        .time_since_epoch()
+                        .count();
         check(sink.on_signal(sig), "ConsoleSignalSink::on_signal enqueues signal cleanly");
         sink.flush();
         sink.stop();
+        after_ms = std::chrono::floor<std::chrono::milliseconds>(
+                       std::chrono::system_clock::now())
+                       .time_since_epoch()
+                       .count();
         sink.stop(); // idempotent check
         check_eq(sink.dropped_signals(), uint64_t{0}, "ConsoleSignalSink dropped_signals == 0");
     }
@@ -2393,8 +2524,46 @@ void test_console_signal_sink_formatting() {
         " | gross_bps=91 net_bps=56"
         " | notional=2503.9057253 net_profit=14.1583372"
         " | stale_ms=4 ex_ts_diff_ms=17\n";
-    check(rendered == expected, "ConsoleSignalSink renders exact fixed-point line",
+    check(rendered.size() == 25 + expected.size() &&
+              rendered[24] == ' ' &&
+              rendered.substr(25) == expected,
+          "ConsoleSignalSink renders timestamp prefix + exact fixed-point line",
           "got: " + rendered);
+    bool ts_in_window = false;
+    if (rendered.size() >= 24) {
+        const auto parsed_ts =
+            adapters::exchanges::parse_iso8601_ms(std::string_view{rendered}.substr(0, 24));
+        if (parsed_ts.has_value()) {
+            ts_in_window = (*parsed_ts >= before_ms && *parsed_ts <= after_ms);
+        }
+    }
+    check(ts_in_window,
+          "ConsoleSignalSink timestamp prefix is valid UTC ISO-8601 within emit window",
+          "got: " + rendered);
+
+    // Deterministic timestamp formatting checks (leading zeros and Unix epoch)
+    {
+        adapters::console::detail::LineBuilder lb;
+        const auto fixed_tp =
+            std::chrono::sys_days{std::chrono::year{2026} / std::chrono::January / 2} +
+            std::chrono::hours{3} + std::chrono::minutes{4} +
+            std::chrono::seconds{5} + std::chrono::milliseconds{6};
+        adapters::console::detail::format_signal(lb, sig, fixed_tp);
+        const std::string fixed_rendered{lb.view()};
+        const std::string fixed_expected = "2026-01-02T03:04:05.006Z " + expected;
+        check(fixed_rendered == fixed_expected,
+              "format_signal formats UTC timestamp with leading zeros accurately",
+              "got: " + fixed_rendered);
+    }
+    {
+        adapters::console::detail::LineBuilder lb;
+        adapters::console::detail::format_signal(lb, sig, std::chrono::system_clock::time_point{});
+        const std::string_view epoch_rendered = lb.view();
+        constexpr std::string_view epoch_prefix = "1970-01-01T00:00:00.000Z [ARB] ";
+        check(epoch_rendered.substr(0, epoch_prefix.size()) == epoch_prefix,
+              "format_signal formats Unix epoch timestamp accurately",
+              "got: " + std::string{epoch_rendered});
+    }
 
     // Stream exception safety: enqueue succeeds, consumer swallows stream exceptions without terminating
     {
@@ -2574,6 +2743,43 @@ void test_console_signal_sink_formatting() {
     lb.finish_line();
     check_eq(lb.view().size(), std::size_t{512}, "LineBuilder truncated length == 512");
     check(lb.view().back() == '\n', "LineBuilder guarantees trailing newline on truncation");
+
+    // Idle wait/wake & responsive stop() test (exercises futex wait/notify_one path)
+    {
+        std::ostringstream wake_oss;
+        std::chrono::milliseconds stop_elapsed{0};
+        {
+            adapters::console::ConsoleSignalSink wake_sink(wake_oss);
+            for (int32_t i = 1; i <= 5; ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds{5});
+                ArbitrageSignal s = sig;
+                s.net_spread_bps = i;
+                check(wake_sink.on_signal(s), "Idle wake sink: enqueue after idle park");
+                wake_sink.flush();
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds{5});
+            const auto t0 = std::chrono::steady_clock::now();
+            wake_sink.stop();
+            stop_elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t0);
+        }
+        const std::string out = wake_oss.str();
+        std::size_t pos = 0;
+        bool in_order = true;
+        for (int32_t i = 1; i <= 5; ++i) {
+            const std::string needle = "net_bps=" + std::to_string(i) + " ";
+            const std::size_t found = out.find(needle, pos);
+            if (found == std::string::npos) {
+                in_order = false;
+                break;
+            }
+            pos = found + needle.size();
+        }
+        check(in_order, "Idle wake sink: all 5 signals delivered in order across idle cycles");
+        check(stop_elapsed.count() < 500,
+              "Idle wake sink: stop() wakes parked consumer promptly",
+              "stop_ms=" + std::to_string(stop_elapsed.count()));
+    }
 }
 
 // ============================================================================

@@ -65,17 +65,23 @@ namespace adapters::exchanges {
             return book_utils::materialize_tick(*view);
         }
 
-        // Zero-copy hot-path parse: returned spans point directly into SymbolBook and
-        // remain valid until the next parse()/parse_view()/reset() call on this parser.
+        // Safe fallback for unpadded views (e.g., unit tests); copies into padded_buf_.
         [[nodiscard]] std::optional<domain::OrderBookView> parse_view(
             std::string_view raw_json, int64_t local_recv_ts_ns) {
             fill_padded_buffer(padded_buf_, raw_json, simdjson::SIMDJSON_PADDING);
             const simdjson::padded_string_view view(
                 padded_buf_.data(), raw_json.size(), padded_buf_.size());
+            return parse_view(view, local_recv_ts_ns);
+        }
 
+        // Zero-copy hot-path parse: caller guarantees at least simdjson::SIMDJSON_PADDING
+        // readable bytes past raw_json.size(). Returned spans point directly into SymbolBook
+        // and remain valid until the next parse()/parse_view()/reset() call on this parser.
+        [[nodiscard]] std::optional<domain::OrderBookView> parse_view(
+            simdjson::padded_string_view raw_json, int64_t local_recv_ts_ns) {
             simdjson::ondemand::document doc;
             simdjson::ondemand::object root;
-            if (parser_.iterate(view).get(doc) != simdjson::SUCCESS ||
+            if (parser_.iterate(raw_json).get(doc) != simdjson::SUCCESS ||
                 doc.get_object().get(root) != simdjson::SUCCESS) {
                 return std::nullopt;
             }

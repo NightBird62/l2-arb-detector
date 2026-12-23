@@ -25,6 +25,7 @@
 #include <iostream>
 #include <memory>
 #include <ostream>
+#include <simdjson.h>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -38,7 +39,7 @@ namespace app {
     };
 
     struct ArbitrageAppOptions {
-        EndpointConfig okx_endpoint{"ws.okx.com", "8443", "/ws/v5/public"};
+        EndpointConfig okx_endpoint{"ws.okx.com", "443", "/ws/v5/public"};
         EndpointConfig kraken_endpoint{"ws.kraken.com", "443", "/v2"};
         std::chrono::seconds okx_ping_interval{15};
         std::chrono::seconds okx_watchdog_timeout{25};
@@ -117,7 +118,7 @@ namespace app {
 
             okx_client_ = std::make_shared<adapters::network::WsClient>(
                 ioc_, ctx_,
-                [this](std::string_view raw_json, int64_t recv_ts_ns) {
+                [this](simdjson::padded_string_view raw_json, int64_t recv_ts_ns) {
                     if (const auto view = okx_parser_.parse_view(raw_json, recv_ts_ns)) {
                         if (!okx_recovery_.is_quarantined(view->symbol)) {
                             okx_recovery_.on_valid_tick(view->symbol);
@@ -143,7 +144,7 @@ namespace app {
             // handling for heartbeats and pong responses, keeping on_exchange_activity intact).
             kraken_client_ = std::make_shared<adapters::network::WsClient>(
                 ioc_, ctx_,
-                [this](std::string_view raw_json, int64_t recv_ts_ns) {
+                [this](simdjson::padded_string_view raw_json, int64_t recv_ts_ns) {
                     if (const auto view = kraken_parser_.parse_view(raw_json, recv_ts_ns)) {
                         if (!kraken_recovery_.is_quarantined(view->symbol)) {
                             kraken_recovery_.on_valid_tick(view->symbol);

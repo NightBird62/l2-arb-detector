@@ -27,6 +27,7 @@
 #include <functional>
 #include <iostream>
 #include <memory>
+#include <simdjson.h>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -1328,6 +1329,104 @@ void test_ws_client(boost::asio::ssl::context& server_ssl) {
         check_eq(accept_count, 1, "WsClient peer-initiated close: zero reconnects after close()");
         check(weak_peer_close.expired(),
               "WsClient peer-initiated close: weak_ptr expired cleanly");
+    }
+
+    // 6.16 Zero-copy simdjson::padded_string_view delivery (small & >64 KiB reallocating frames)
+    {
+        std::weak_ptr<WsClient> weak_pad;
+        std::size_t frames_checked = 0;
+        bool all_padded_ok = true;
+        bool all_parsed_ok = true;
+        std::size_t large_len_seen = 0;
+        {
+            net::io_context ioc;
+            ssl::context client_ssl{ssl::context::tls_client};
+            client_ssl.set_verify_mode(ssl::verify_none);
+
+            tcp::acceptor acceptor(ioc, tcp::endpoint(net::ip::make_address("127.0.0.1"), 0));
+            const uint16_t port = acceptor.local_endpoint().port();
+
+            auto server = std::make_shared<LoopbackWsServer>(ioc, server_ssl);
+            simdjson::ondemand::parser json_parser;
+
+            std::shared_ptr<WsClient> client;
+            client = std::make_shared<WsClient>(
+                ioc, client_ssl,
+                [&](simdjson::padded_string_view msg, int64_t) {
+                    ++frames_checked;
+                    bool padded = msg.has_sufficient_padding() &&
+                                  msg.padding() >= simdjson::SIMDJSON_PADDING;
+                    if (padded) {
+                        for (std::size_t i = 0; i < simdjson::SIMDJSON_PADDING; ++i) {
+                            if (msg.data()[msg.size() + i] != '\0') {
+                                padded = false;
+                                break;
+                            }
+                        }
+                    }
+                    all_padded_ok = all_padded_ok && padded;
+
+                    simdjson::ondemand::document doc;
+                    std::string_view tag;
+                    const bool parsed =
+                        (json_parser.iterate(msg).get(doc) == simdjson::SUCCESS &&
+                         doc["tag"].get_string().get(tag) == simdjson::SUCCESS &&
+                         tag == (frames_checked == 1 ? "small" : "large"));
+                    all_parsed_ok = all_parsed_ok && parsed;
+
+                    if (frames_checked == 2) {
+                        large_len_seen = msg.size();
+                        client->close();
+                    }
+                });
+            weak_pad = client;
+
+            net::steady_timer guard(ioc, std::chrono::seconds{5});
+            guard.async_wait([&client](beast::error_code ec) {
+                if (!ec) client->close();
+            });
+
+            server->start(acceptor, [server, &guard](beast::error_code ec) {
+                if (ec) return;
+                server->read_next([server, &guard](beast::error_code r_ec, std::string) {
+                    if (r_ec) return;
+                    const std::string small_json = R"({"tag":"small","n":1})";
+                    std::string large_json = R"({"tag":"large","blob":")";
+                    large_json.append(WsClient::DEFAULT_READ_BUFFER_RESERVE + 4096, 'a');
+                    large_json += R"("})";
+                    server->write_text(
+                        small_json, [server, large_json = std::move(large_json), &guard](
+                                        beast::error_code w1_ec) mutable {
+                            if (w1_ec) return;
+                            server->write_text(
+                                std::move(large_json), [server, &guard](beast::error_code) {
+                                    guard.cancel();
+                                    server->read_next([server](beast::error_code, std::string) {});
+                                });
+                        });
+                });
+            });
+
+            {
+                StreamRedirect log_out(std::cout);
+                client->run("127.0.0.1", std::to_string(port), "/ws", R"({"sub":1})");
+                ioc.run();
+            }
+
+            client.reset();
+            server.reset();
+        }
+        check_eq(frames_checked, std::size_t{2},
+                 "WsClient padded_string_view: received small and large frames");
+        check(large_len_seen > WsClient::DEFAULT_READ_BUFFER_RESERVE,
+              "WsClient padded_string_view: large frame exceeded initial reserve",
+              "large_len=" + std::to_string(large_len_seen));
+        check(all_padded_ok,
+              "WsClient padded_string_view: sufficient zero-filled SIMDJSON_PADDING on both frames");
+        check(all_parsed_ok,
+              "WsClient padded_string_view: direct simdjson::ondemand::parser::iterate succeeded");
+        check(weak_pad.expired(),
+              "WsClient padded_string_view: weak_ptr expired cleanly");
     }
 }
 
